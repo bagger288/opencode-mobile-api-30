@@ -3,6 +3,7 @@ package ai.opencode.app
 import ai.opencode.core.dependencies.AppContext
 import ai.opencode.core.dependencies.DependencyValues
 import ai.opencode.core.haptics.AudioSessionHaptics
+import ai.opencode.core.localization.AppLocale
 import ai.opencode.core.log.AppLog
 import ai.opencode.core.scene.ActiveScene
 import ai.opencode.devtools.DevTools
@@ -57,10 +58,15 @@ class OpenCodeApplication : Application(), Configuration.Provider {
 
     private var started = false
 
+    override fun attachBaseContext(base: Context) {
+        super.attachBaseContext(AppLocale.wrap(base))
+    }
+
     override fun onCreate() {
         super.onCreate()
         // A WebView renderer can run this class in its isolated process, which has no storage.
         if (Process.isIsolated()) return
+        AppLocale.applyDefault(this)
         if (UserManagerCompat.isUserUnlocked(this)) {
             startUp()
             return

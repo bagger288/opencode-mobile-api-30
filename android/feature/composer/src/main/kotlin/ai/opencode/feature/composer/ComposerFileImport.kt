@@ -12,6 +12,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
@@ -23,6 +24,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.util.Locale
 import java.util.UUID
 
@@ -173,7 +175,7 @@ object ComposerUriStaging {
             throw error
         }
         val declared = resolver.getType(source)?.takeIf { it != "application/octet-stream" }
-        val head = runCatching { destination.inputStream().use { it.readNBytes(4096) } }.getOrDefault(ByteArray(0))
+        val head = runCatching { destination.inputStream().use { it.readHead(4096) } }.getOrDefault(ByteArray(0))
         return ComposerStagedFile(
             id = id,
             name = fileName,
@@ -194,6 +196,19 @@ object ComposerPickers {
      * when the server takes uploads ([includesVideos]). Needs no storage permission.
      */
     fun photosIntent(maxItems: Int = AttachmentPickerButton.MAX_PHOTO_SELECTION, includesVideos: Boolean): Intent {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+            intent.addCategory(Intent.CATEGORY_OPENABLE)
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+            if (maxItems > 1) intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            if (includesVideos) {
+                intent.type = "*/*"
+                intent.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+            } else {
+                intent.type = "image/*"
+            }
+            return intent
+        }
         val intent = Intent(MediaStore.ACTION_PICK_IMAGES)
         if (maxItems > 1) intent.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, maxItems)
         if (!includesVideos) intent.type = "image/*"
@@ -211,4 +226,15 @@ object ComposerPickers {
     /** A picked item whose type is a movie. */
     fun isVideo(uri: Uri, context: Context = dependency(AppContext)): Boolean =
         context.contentResolver.getType(uri)?.startsWith("video/") == true
+}
+
+private fun InputStream.readHead(limit: Int): ByteArray {
+    val buffer = ByteArray(limit)
+    var count = 0
+    while (count < limit) {
+        val read = read(buffer, count, limit - count)
+        if (read < 0) break
+        count += read
+    }
+    return if (count == limit) buffer else buffer.copyOf(count)
 }

@@ -10,6 +10,7 @@ import ai.opencode.server.TranscriptCachePersistence
 import ai.opencode.core.dependencies.dependency
 import ai.opencode.core.diagnostics.PerfFrameSampler
 import ai.opencode.core.diagnostics.PerfTimeline
+import ai.opencode.core.localization.AppLocale
 import ai.opencode.core.sharing.shared
 import ai.opencode.core.ui.ThemeSharedKeys
 import ai.opencode.feature.composer.DictationPermissionClient
@@ -73,8 +74,9 @@ class MainActivity : ComponentActivity(), SessionKeyboardShortcutHost {
     override var sessionKeyboardShortcuts: SessionKeyboardShortcutHandler? = null
 
     override fun attachBaseContext(newBase: Context) {
-        super.attachBaseContext(newBase)
-        LeftToRight.configuration(newBase)?.let(::applyOverrideConfiguration)
+        val base = AppLocale.wrap(newBase)
+        super.attachBaseContext(base)
+        LeftToRight.configuration(base)?.let(::applyOverrideConfiguration)
     }
 
     private class TouchModeExit(val at: Long, val hadFocus: Boolean)
@@ -217,6 +219,7 @@ class MainActivity : ComponentActivity(), SessionKeyboardShortcutHost {
         val uiModeManager = getSystemService(UiModeManager::class.java)
         lifecycleScope.launch {
             shared(ThemeSharedKeys.appearanceColorScheme).flow.collect { scheme ->
+                if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) return@collect
                 val mode = when (scheme.isDark) {
                     true -> UiModeManager.MODE_NIGHT_YES
                     false -> UiModeManager.MODE_NIGHT_NO

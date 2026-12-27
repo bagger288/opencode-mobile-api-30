@@ -1,12 +1,20 @@
 package ai.opencode.feature.session.agentactivity
 
+import android.os.Build
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
@@ -201,17 +209,113 @@ object AgentActivityOrb {
         val m = margin(sizeDp) * density
         val side = box + 2 * m
         val packed = pack(field, cells, area = side, size = sizeDp, density = density, dark = dark, out = scratch)
-        val shader = AgentActivityShaders.orbShader
-        shader.setFloatUniform("header0", packed.header0)
-        shader.setFloatUniform("header1", packed.header1)
-        shader.setFloatUniform("glowRGB", packed.glowRGB)
-        shader.setFloatUniform("neutral", packed.neutral)
-        shader.setFloatUniform("neutralCore", packed.neutralCore)
-        shader.setFloatUniform("accent", packed.accent)
-        shader.setFloatUniform("accentCore", packed.accentCore)
-        shader.setFloatUniform("cells", packed.cells)
-        translate((size.width - box) / 2 - m, (size.height - box) / 2 - m) {
-            drawIntoCanvas { it.nativeCanvas.drawRect(0f, 0f, side, side, AgentActivityShaders.orbPaint) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val shader = AgentActivityShaders.orbShader
+            shader.setFloatUniform("header0", packed.header0)
+            shader.setFloatUniform("header1", packed.header1)
+            shader.setFloatUniform("glowRGB", packed.glowRGB)
+            shader.setFloatUniform("neutral", packed.neutral)
+            shader.setFloatUniform("neutralCore", packed.neutralCore)
+            shader.setFloatUniform("accent", packed.accent)
+            shader.setFloatUniform("accentCore", packed.accentCore)
+            shader.setFloatUniform("cells", packed.cells)
+            translate((size.width - box) / 2 - m, (size.height - box) / 2 - m) {
+                drawIntoCanvas { it.nativeCanvas.drawRect(0f, 0f, side, side, AgentActivityShaders.orbPaint) }
+            }
+        } else {
+            translate((size.width - box) / 2 - m, (size.height - box) / 2 - m) {
+                drawOrbCpu(packed)
+            }
+        }
+    }
+
+    private fun DrawScope.drawOrbCpu(packed: Packed) {
+        val originX = packed.header0[0]
+        val originY = packed.header0[1]
+        val pitch = packed.header0[2]
+        val glowAmount = packed.header1[0]
+        val glowPeak = packed.header1[1]
+        val isDark = packed.header1[2] > 0.5f
+        val a0 = packed.header1[3]
+        val gridSide = 7f * pitch
+        val centreX = originX + gridSide * 0.5f
+        val centreY = originY + gridSide * 0.5f
+
+        fun rgb(array: FloatArray, alpha: Float) = Color(array[0], array[1], array[2], alpha.coerceIn(0f, 1f))
+        fun mixArray(a: FloatArray, b: FloatArray, t: Float): Color {
+            val k = t.coerceIn(0f, 1f)
+            return Color(
+                a[0] + (b[0] - a[0]) * k,
+                a[1] + (b[1] - a[1]) * k,
+                a[2] + (b[2] - a[2]) * k,
+                alpha = 1f,
+            )
+        }
+        fun mixColor(a: Color, b: Color, t: Float): Color {
+            val k = t.coerceIn(0f, 1f)
+            return Color(
+                a.red + (b.red - a.red) * k,
+                a.green + (b.green - a.green) * k,
+                a.blue + (b.blue - a.blue) * k,
+                alpha = 1f,
+            )
+        }
+
+        if (glowAmount > 1e-3f) {
+            val sigma = 2.2f * pitch
+            val reach = 3.6f * sigma
+            val g = min(1f, glowAmount) * glowPeak
+            val glow = rgb(packed.glowRGB, g)
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(glow, glow.copy(alpha = 0f)),
+                    center = Offset(centreX, centreY),
+                    radius = reach,
+                ),
+                topLeft = Offset(centreX - reach, centreY - reach),
+                size = Size(reach * 2f, reach * 2f),
+            )
+        }
+
+        val top = if (isDark) 0.96f else 1f
+        val expBase = if (isDark) 0.9f else 0.75f
+        for (i in 0 until 49) {
+            val base = i * 4
+            val dotSize = packed.cells[base + 3]
+            if (dotSize <= 0f) continue
+            val row = i / 7
+            val column = i % 7
+            val dotX = originX + (column + 0.5f) * pitch
+            val dotY = originY + (row + 0.5f) * pitch
+            val p = packed.cells[base].coerceIn(0f, 1f)
+            val fresh = packed.cells[base + 1].coerceIn(0f, 1f)
+            val dotAccent = packed.cells[base + 2].coerceIn(0f, 1f)
+
+            val step = ((p - 0.03f) / (0.2f - 0.03f)).coerceIn(0f, 1f)
+            val sstep = step * step * (3f - 2f * step)
+            val shrink = 1f + ((0.82f + 0.18f * fresh) - 1f) * sstep
+            val radius = (0.25f + 0.17f * max(p, 1e-5f).pow(0.6f)) * shrink * pitch * dotSize
+            val haloPeak = 0.22f * p * p
+            val outer = radius + 0.5f * pitch
+            val dotColor = mixColor(
+                mixArray(packed.neutral, packed.neutralCore, p * p * 1.1f),
+                mixArray(packed.accent, packed.accentCore, p * p * 1.1f),
+                dotAccent,
+            )
+            if (haloPeak > 0.008f && outer > radius) {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(dotColor.copy(alpha = haloPeak), dotColor.copy(alpha = 0f)),
+                        center = Offset(dotX, dotY),
+                        radius = outer,
+                    ),
+                    radius = outer,
+                    center = Offset(dotX, dotY),
+                )
+            }
+            val expPow = expBase * (1.4f - 0.4f * fresh)
+            val dotAlpha = a0 + (top - a0) * max(p, 1e-5f).pow(expPow)
+            drawCircle(color = dotColor.copy(alpha = dotAlpha.coerceIn(0f, 1f)), radius = radius, center = Offset(dotX, dotY))
         }
     }
 }

@@ -2,7 +2,11 @@ package ai.opencode.feature.drawer.catchup
 
 import ai.opencode.core.motion.rememberReduceMotion
 import ai.opencode.core.ui.OpenCodeTheme
+import android.graphics.Bitmap
+import android.graphics.Paint
 import android.graphics.RuntimeShader
+import android.os.Build
+import androidx.annotation.RequiresApi
 import android.view.accessibility.AccessibilityManager
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.WindowInsets
@@ -20,6 +24,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -29,6 +36,8 @@ import androidx.lifecycle.compose.currentStateAsState
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.sin
 
 /**
  * The calm dot-matrix Drift field behind the Catch Up stack that blooms as the last card goes, an
@@ -68,11 +77,11 @@ fun CatchUpDriftFieldView(isFinished: Boolean, modifier: Modifier = Modifier) {
     }
 
     Canvas(modifier.clearAndSetSemantics {}) {
-        val scale = density.density
-        val shader = renderer.update(
+        renderer.draw(
+            scope = this,
             widthPx = size.width,
             heightPx = size.height,
-            scale = scale,
+            scale = density.density,
             now = now.doubleValue,
             finishStart = finishStart,
             isFinished = isFinished,
@@ -80,8 +89,7 @@ fun CatchUpDriftFieldView(isFinished: Boolean, modifier: Modifier = Modifier) {
             isDark = isDark,
             safeTopPx = safeTop.toFloat(),
             safeBottomPx = safeBottom.toFloat(),
-        ) ?: return@Canvas
-        drawRect(ShaderBrush(shader))
+        )
     }
 }
 
@@ -104,10 +112,14 @@ internal fun rememberTouchExplorationEnabled(): Boolean {
 }
 /** Owns the shader and its uniforms. */
 internal class CatchUpDriftRenderer {
-    private val shader = RuntimeShader(SHADER)
+    private var gpu: CatchUpDriftGpu? = null
+    private var cpuBitmap: Bitmap? = null
+    private var cpuKey: CpuKey? = null
+    private val cpuPaint = Paint()
     private val startTime = clock()
 
-    fun update(
+    fun draw(
+        scope: DrawScope,
         widthPx: Float,
         heightPx: Float,
         scale: Float,
@@ -118,8 +130,8 @@ internal class CatchUpDriftRenderer {
         isDark: Boolean,
         safeTopPx: Float,
         safeBottomPx: Float,
-    ): RuntimeShader? {
-        if (widthPx < 1 || heightPx < 1 || scale <= 0) return null
+    ) {
+        if (widthPx < 1 || heightPx < 1 || scale <= 0) return
         val widthPt = widthPx / scale
         val heightPt = heightPx / scale
         val cols = floor(widthPt / PITCH_PT)
@@ -154,20 +166,182 @@ internal class CatchUpDriftRenderer {
         val stageBottom = heightPt - (safeBottomPx / scale + CatchUpMetrics.footerHeight.value)
         val centreX = widthPt * 0.5f
         val centreY = (stageTop + stageBottom) * 0.5f
-
         val palette = if (isDark) DARK else LIGHT
-        shader.setFloatUniform("grid", PITCH_PT * scale, cols, rows, scale)
-        shader.setFloatUniform("origin", originXPt * scale, originYPt * scale, heightPx, if (isDark) 1f else 0f)
-        shader.setFloatUniform("look", time, level, swell, finishTime)
-        shader.setFloatUniform("centre", centreX, centreY, 82f, 42f)
-        shader.setFloatUniform("you", palette[0], palette[1], palette[2], 1f)
-        shader.setFloatUniform("youCore", palette[3], palette[4], palette[5], 1f)
-        shader.setFloatUniform("agent", palette[6], palette[7], palette[8], 1f)
-        shader.setFloatUniform("agentCore", palette[9], palette[10], palette[11], 1f)
-        return shader
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val gpu = gpu ?: CatchUpDriftGpu().also { gpu = it }
+            gpu.draw(
+                scope, PITCH_PT * scale, cols, rows, scale,
+                originXPt * scale, originYPt * scale, heightPx, isDark,
+                time, level, swell, finishTime, centreX, centreY, palette,
+            )
+        } else {
+            drawCpu(
+                scope, widthPx, heightPx, scale, cols, rows, originXPt, originYPt,
+                time, level, swell, finishTime, centreX, centreY, isDark, palette,
+            )
+        }
+    }
+
+    private data class CpuKey(
+        val width: Int,
+        val height: Int,
+        val scale: Float,
+        val cols: Int,
+        val rows: Int,
+        val dark: Boolean,
+        val timeBucket: Long,
+        val levelQ: Int,
+        val swellQ: Int,
+        val finishQ: Int,
+    )
+
+    private fun drawCpu(
+        scope: DrawScope,
+        widthPx: Float,
+        heightPx: Float,
+        scale: Float,
+        cols: Float,
+        rows: Float,
+        originXPt: Float,
+        originYPt: Float,
+        time: Float,
+        level: Float,
+        swell: Float,
+        finishTime: Float,
+        centreX: Float,
+        centreY: Float,
+        isDark: Boolean,
+        palette: FloatArray,
+    ) {
+        val w = widthPx.toInt().coerceAtLeast(1)
+        val h = heightPx.toInt().coerceAtLeast(1)
+        val key = CpuKey(
+            width = w,
+            height = h,
+            scale = scale,
+            cols = cols.toInt(),
+            rows = rows.toInt(),
+            dark = isDark,
+            timeBucket = floor(time * 10f).toLong(),
+            levelQ = (level * 500f).toInt(),
+            swellQ = (swell * 500f).toInt(),
+            finishQ = (finishTime * 30f).toInt(),
+        )
+        if (key != cpuKey || cpuBitmap == null) {
+            val existing = cpuBitmap
+            val bitmap = if (existing?.width == w && existing.height == h) existing else Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            cpuBitmap = bitmap
+            bitmap.eraseColor(0)
+            val canvas = android.graphics.Canvas(bitmap)
+            paintCpu(canvas, scale, cols, rows, originXPt, originYPt, time, level, swell, finishTime, centreX, centreY, isDark, palette)
+            cpuKey = key
+        }
+        val bitmap = cpuBitmap ?: return
+        scope.drawIntoCanvas { canvas ->
+            canvas.nativeCanvas.drawBitmap(bitmap, 0f, 0f, cpuPaint)
+        }
+    }
+
+    private fun paintCpu(
+        canvas: android.graphics.Canvas,
+        scale: Float,
+        cols: Float,
+        rows: Float,
+        originXPt: Float,
+        originYPt: Float,
+        time: Float,
+        level: Float,
+        swell: Float,
+        finishTime: Float,
+        centreX: Float,
+        centreY: Float,
+        isDark: Boolean,
+        palette: FloatArray,
+    ) {
+        val pitch = PITCH_PT * scale * CPU_PITCH_FACTOR
+        val usedCols = floor(cols / CPU_PITCH_FACTOR).toInt()
+        val usedRows = floor(rows / CPU_PITCH_FACTOR).toInt()
+        val originX = originXPt * scale + (PITCH_PT * scale * (CPU_PITCH_FACTOR - 1f)) * 0.5f
+        val originY = originYPt * scale + (PITCH_PT * scale * (CPU_PITCH_FACTOR - 1f)) * 0.5f
+        val breath = 0.5f + 0.5f * sin(6.2831853f * time / 3.8f)
+        val clearStrength = if (finishTime < 0f) 0f else (finishTime / 0.3f).coerceIn(0f, 1f)
+        val a0 = if (isDark) 0.022f else 0.032f
+        val top = if (isDark) 0.36f else 0.40f
+        val expBase = if (isDark) 1.05f else 0.95f
+        val you = FloatArray(3) { palette[it] }
+        val youCore = FloatArray(3) { palette[3 + it] }
+        val agent = FloatArray(3) { palette[6 + it] }
+        val agentCore = FloatArray(3) { palette[9 + it] }
+        val paint = cpuPaint
+        paint.isAntiAlias = true
+        for (cellY in 0 until usedRows) {
+            for (cellX in 0 until usedCols) {
+                val ctrX = originX + (cellX + 0.5f) * pitch
+                val ctrY = originY + (cellY + 0.5f) * pitch
+                val ptX = ctrX / scale - centreX
+                val ptY = ctrY / scale - centreY
+                val dist = kotlin.math.sqrt(ptX * ptX + ptY * ptY)
+                val qx = ptX / 105f + 3.7f
+                val qy = ptY / 105f + 1.9f
+                val wx = fbm(qx, qy + time * 0.04f)
+                val wy = fbm(qx + 5.2f, qy - time * 0.035f)
+                val n = fbm(qx + 1.4f * wx + time * 0.045f, qy + 1.4f * wy - time * 0.025f)
+                var intensity = 0.05f + 0.28f * max(n, 0f) * max(n, 0f) * (0.85f + 0.15f * breath)
+                val pulse = swell * (0.55f + 0.45f * breath) * kotlin.math.exp(-dist * dist / (2f * 195f * 195f))
+                intensity += 0.24f * pulse
+                val ex = ptX / (82f + 32f)
+                val ey = ptY / (42f + 24f)
+                val e = kotlin.math.sqrt(ex * ex + ey * ey)
+                val clearing = mixF(1f, mixF(0.55f, 1f, smoothstep(0.45f, 1.15f, e)), clearStrength)
+                val p = (intensity * level * clearing).coerceIn(0f, 1f)
+                val ratio = mixF(wx, 0.68f, (pulse * 0.8f).coerceIn(0f, 0.55f)).coerceIn(0f, 1f)
+                val alpha = a0 + (top - a0) * max(p, 1e-5f).pow(expBase)
+                val rad = (0.24f + 0.13f * max(p, 1e-5f).pow(0.65f)) * pitch
+                val core = (p * p * 1.1f).coerceIn(0f, 0.9f) * 0.5f
+                val cy0 = mix3(you, youCore, core)
+                val ca0 = mix3(agent, agentCore, core)
+                val col = mix3(ca0, cy0, ratio)
+                paint.color = android.graphics.Color.rgb(
+                    (col[0] * 255f).toInt().coerceIn(0, 255),
+                    (col[1] * 255f).toInt().coerceIn(0, 255),
+                    (col[2] * 255f).toInt().coerceIn(0, 255),
+                )
+                paint.alpha = (alpha * 255f).toInt().coerceIn(0, 255)
+                canvas.drawCircle(ctrX, ctrY, max(rad, 0.5f), paint)
+            }
+        }
+        paint.alpha = 255
     }
 
     companion object {
+        private const val CPU_PITCH_FACTOR = 2f
+
+        private fun fract(x: Float): Float = x - floor(x)
+        private fun hash(x: Float, y: Float): Float = fract(sin(x * 127.1f + y * 311.7f) * 43758.5453f)
+        private fun noise(x: Float, y: Float): Float {
+            val ix = floor(x)
+            val iy = floor(y)
+            val fx = x - ix
+            val fy = y - iy
+            val ux = fx * fx * (3f - 2f * fx)
+            val uy = fy * fy * (3f - 2f * fy)
+            val a = hash(ix, iy)
+            val b = hash(ix + 1f, iy)
+            val c = hash(ix, iy + 1f)
+            val d = hash(ix + 1f, iy + 1f)
+            return mixF(mixF(a, b, ux), mixF(c, d, ux), uy)
+        }
+        private fun fbm(x: Float, y: Float): Float =
+            0.62f * noise(x, y) + 0.38f * noise(x * 2.03f + 7.1f, y * 2.03f + 7.1f)
+        private fun mixF(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+        private fun smoothstep(e0: Float, e1: Float, x: Float): Float {
+            val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f)
+            return t * t * (3f - 2f * t)
+        }
+        private fun mix3(a: FloatArray, b: FloatArray, t: Float): FloatArray =
+            floatArrayOf(mixF(a[0], b[0], t), mixF(a[1], b[1], t), mixF(a[2], b[2], t))
+
         /**
          * The field drifts over seconds, so it's drawn 30 times a second. Android draws it at the
          * screen's own density: a [RuntimeShader] brush has no cheaper lower-resolution target
@@ -274,5 +448,40 @@ internal class CatchUpDriftRenderer {
               return half4(half3(col * alpha), half(alpha));
             }
         """.trimIndent()
+    }
+}
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private class CatchUpDriftGpu {
+    private val shader = RuntimeShader(CatchUpDriftRenderer.SHADER)
+    private val brush = ShaderBrush(shader)
+
+    fun draw(
+        scope: DrawScope,
+        pitch: Float,
+        cols: Float,
+        rows: Float,
+        scale: Float,
+        originX: Float,
+        originY: Float,
+        heightPx: Float,
+        isDark: Boolean,
+        time: Float,
+        level: Float,
+        swell: Float,
+        finishTime: Float,
+        centreX: Float,
+        centreY: Float,
+        palette: FloatArray,
+    ) {
+        shader.setFloatUniform("grid", pitch, cols, rows, scale)
+        shader.setFloatUniform("origin", originX, originY, heightPx, if (isDark) 1f else 0f)
+        shader.setFloatUniform("look", time, level, swell, finishTime)
+        shader.setFloatUniform("centre", centreX, centreY, 82f, 42f)
+        shader.setFloatUniform("you", palette[0], palette[1], palette[2], 1f)
+        shader.setFloatUniform("youCore", palette[3], palette[4], palette[5], 1f)
+        shader.setFloatUniform("agent", palette[6], palette[7], palette[8], 1f)
+        shader.setFloatUniform("agentCore", palette[9], palette[10], palette[11], 1f)
+        scope.drawRect(brush)
     }
 }

@@ -11,6 +11,7 @@ import ai.opencode.core.dependencies.AppContext
 import ai.opencode.core.dependencies.dependency
 import ai.opencode.core.haptics.Haptic
 import ai.opencode.core.haptics.HapticsClient
+import ai.opencode.core.localization.AppLocale
 import ai.opencode.core.log.AppLog
 import ai.opencode.core.ui.OpenCodeAppTheme
 import ai.opencode.core.ui.OpenCodeIcon
@@ -19,6 +20,7 @@ import ai.opencode.core.ui.OpenCodeSecondaryButton
 import ai.opencode.core.ui.SFSymbol
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -92,14 +94,15 @@ class AskOpenCodeActivity : ComponentActivity() {
     private val model: AskOpenCodeModel by viewModels()
 
     override fun attachBaseContext(newBase: Context) {
-        super.attachBaseContext(newBase)
-        LeftToRight.configuration(newBase)?.let(::applyOverrideConfiguration)
+        val base = AppLocale.wrap(newBase)
+        super.attachBaseContext(base)
+        LeftToRight.configuration(base)?.let(::applyOverrideConfiguration)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        window.setHideOverlayWindows(true)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) window.setHideOverlayWindows(true)
         window.decorView.filterTouchesWhenObscured = true
         if (savedInstanceState == null) model.start(intent, sendsAtOnce = AppActionActivity.isVerifiedAssistant(this))
         setContent {

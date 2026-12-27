@@ -193,7 +193,7 @@ fun rememberAppAppearance(): AppAppearance {
 
 /**
  * Android's Increase Contrast: the system contrast level (Android 14+) at medium or high. Live.
- * Standard on Android 13.
+ * Standard below Android 14.
  */
 @Composable
 fun rememberHighContrast(): Boolean {

@@ -1,6 +1,8 @@
 package ai.opencode.core.ui
 
 import android.content.Context
+import android.os.Build
+import androidx.annotation.RequiresApi
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
@@ -18,8 +20,14 @@ import androidx.compose.ui.platform.LocalContext
  * has no roles for them, and tinting them with the wallpaper would hurt legibility.
  */
 object DynamicSystemTheme {
-    /** The wallpaper's Material colour scheme. */
-    fun colorScheme(context: Context, isDark: Boolean): ColorScheme {
+    /** The wallpaper's Material colour scheme, or null where Material You is unavailable. */
+    fun colorScheme(context: Context, isDark: Boolean): ColorScheme? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+        return dynamicColorScheme(context, isDark)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun dynamicColorScheme(context: Context, isDark: Boolean): ColorScheme {
         if (isDark) {
             return dynamicDarkColorScheme(context)
         }
@@ -31,8 +39,8 @@ object DynamicSystemTheme {
         return ThemeDefinition(
             id = AppTheme.System,
             title = AppTheme.System.title,
-            light = variant(colorScheme(context, isDark = false), ThemePalette.system.light),
-            dark = variant(colorScheme(context, isDark = true), ThemePalette.system.dark),
+            light = colorScheme(context, isDark = false)?.let { variant(it, ThemePalette.system.light) } ?: ThemePalette.system.light,
+            dark = colorScheme(context, isDark = true)?.let { variant(it, ThemePalette.system.dark) } ?: ThemePalette.system.dark,
         )
     }
 

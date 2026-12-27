@@ -259,11 +259,13 @@ class LiveDictation(
             release(recording)
             throw CancellationException("Dictation press over")
         }
-        recording.capture = engine.startCapture(recording.input) { event ->
-            when (event) {
-                // Finalizing what was heard ends the stream, so the reducer leaves
-                // the dictating state with the words in the draft, unsent.
-                DictationCaptureEvent.Interrupted -> scope.launch { interrupt(recording) }
+        if (engine.streamsAudio) {
+            recording.capture = engine.startCapture(recording.input) { event ->
+                when (event) {
+                    // Finalizing what was heard ends the stream, so the reducer leaves
+                    // the dictating state with the words in the draft, unsent.
+                    DictationCaptureEvent.Interrupted -> scope.launch { interrupt(recording) }
+                }
             }
         }
         current = recording
@@ -293,6 +295,7 @@ class LiveDictation(
             // Cancelled while it loaded: `release` handed the load back for the
             // next press, which may be using its model already.
             val format = recording.capture?.format
+                ?: if (engine.streamsAudio) null else DictationAudioFormat(sampleRate = 16_000, channelCount = 1)
             if (recording.load !== load || recording.input.isDiscarded || format == null) {
                 if (recording.load === load) handBack(recording)
                 return deliver(recording)

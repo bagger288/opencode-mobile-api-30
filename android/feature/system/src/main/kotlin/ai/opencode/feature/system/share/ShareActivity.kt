@@ -3,6 +3,7 @@ package ai.opencode.feature.system.share
 import ai.opencode.feature.system.LeftToRight
 import ai.opencode.core.dependencies.dependency
 import ai.opencode.core.haptics.HapticsClient
+import ai.opencode.core.localization.AppLocale
 import ai.opencode.core.ui.OpenCodeAppTheme
 import ai.opencode.feature.system.intents.SystemActionActivity
 import android.app.Application
@@ -48,8 +49,9 @@ class ShareActivity : ComponentActivity() {
     private val holder: ShareHolder by viewModels()
 
     override fun attachBaseContext(newBase: Context) {
-        super.attachBaseContext(newBase)
-        LeftToRight.configuration(newBase)?.let(::applyOverrideConfiguration)
+        val base = AppLocale.wrap(newBase)
+        super.attachBaseContext(base)
+        LeftToRight.configuration(base)?.let(::applyOverrideConfiguration)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

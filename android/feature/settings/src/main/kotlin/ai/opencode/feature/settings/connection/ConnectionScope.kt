@@ -4,8 +4,9 @@ import ai.opencode.core.motion.rememberReduceMotion
 import ai.opencode.core.ui.OpenCodeTheme
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
-import android.graphics.RuntimeShader
+import android.graphics.Paint
 import android.graphics.Shader
+import android.os.Build
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -15,8 +16,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
@@ -27,6 +29,7 @@ import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -166,8 +169,7 @@ internal class ConnectionScopeRenderer {
     var highContrast = false
 
     private val raster = ConnectionTraceRaster()
-    private val shader = RuntimeShader(ConnectionScopeShaders.CONNECTION_SCOPE_FRAGMENT)
-    private val brush = ShaderBrush(shader)
+    private var gpu: ConnectionScopeGpu? = null
     private var grid: DotScopeGrid? = null
     /** Two fields, alternated per frame, so the render thread never reads one being written. */
     private var fields: List<Pair<Bitmap, BitmapShader>> = emptyList()
@@ -176,6 +178,9 @@ internal class ConnectionScopeRenderer {
     private var lastFrame: Double? = null
     /** The trace's colour now, easing toward the status's ([ConnectionTraceTint]). */
     private var trace: Pair<ScopeColor, ScopeColor>? = null
+    private var baseBitmap: Bitmap? = null
+    private var baseKey: CpuBaseKey? = null
+    private val cpuPaint = Paint().apply { isAntiAlias = true }
 
     /** After a pause the afterglow starts fresh instead of smearing the gap. */
     fun resetClock() {
@@ -191,11 +196,15 @@ internal class ConnectionScopeRenderer {
         if (next != grid) {
             grid = next
             pixels = IntArray(next.count)
-            fields = List(2) {
-                val bitmap = Bitmap.createBitmap(next.columns, next.rows, Bitmap.Config.ARGB_8888)
-                bitmap to BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
-                    filterMode = BitmapShader.FILTER_MODE_NEAREST
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                fields = List(2) {
+                    val bitmap = Bitmap.createBitmap(next.columns, next.rows, Bitmap.Config.ARGB_8888)
+                    bitmap to BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
+                        filterMode = BitmapShader.FILTER_MODE_NEAREST
+                    }
                 }
+            } else {
+                fields = emptyList()
             }
             frameIndex = 0
         }
@@ -204,9 +213,6 @@ internal class ConnectionScopeRenderer {
 
     fun draw(scope: DrawScope, monitor: ConnectionMonitor) {
         val grid = prepareGrid(scope) ?: return
-        if (fields.isEmpty()) return
-        val (bitmap, fieldShader) = fields[frameIndex]
-        frameIndex = (frameIndex + 1) % fields.size
 
         val now = monitor.now()
         val elapsed = min(0.1, now - (lastFrame ?: now))
@@ -225,20 +231,172 @@ internal class ConnectionScopeRenderer {
         }
 
         raster.render(monitor.health, grid, now, elapsed, isStill, highContrast, pixels)
-        bitmap.setPixels(pixels, 0, grid.columns, 0, 0, grid.columns, grid.rows)
-        shader.setInputShader("field", fieldShader)
-
         val (main, mainCore) = trace!!
-        shader.setFloatUniform("grid", grid.pitch, grid.columns.toFloat(), grid.rows.toFloat(), grid.scale)
-        shader.setFloatUniform("origin", grid.originX, grid.originY, grid.width, grid.height)
-        shader.setFloatUniform("state", if (isDark) 1f else 0f, if (highContrast) 1.3f else 1f, FIELD_SCALE, 0f)
-        shader.setFloatUniform("window", windowInset, windowFade, windowInset, cornerRadius)
-        shader.setFloatUniform("mainTint", main.r, main.g, main.b, main.a)
-        shader.setFloatUniform("mainCore", mainCore.r, mainCore.g, mainCore.b, mainCore.a)
-        shader.setFloatUniform("alertTint", palette.alert.r, palette.alert.g, palette.alert.b, palette.alert.a)
-        shader.setFloatUniform("alertCore", palette.alertCore.r, palette.alertCore.g, palette.alertCore.b, palette.alertCore.a)
-        scope.drawRect(brush)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (fields.isEmpty()) return
+            val (bitmap, fieldShader) = fields[frameIndex]
+            frameIndex = (frameIndex + 1) % fields.size
+            bitmap.setPixels(pixels, 0, grid.columns, 0, 0, grid.columns, grid.rows)
+            val gpu = gpu ?: ConnectionScopeGpu().also { gpu = it }
+            gpu.draw(scope, grid, fieldShader, main, mainCore, palette, isDark, highContrast)
+        } else {
+            drawCpu(scope, grid, main, mainCore, palette)
+        }
     }
+
+    private data class CpuBaseKey(
+        val grid: DotScopeGrid,
+        val dark: Boolean,
+        val highContrast: Boolean,
+    )
+
+    private fun drawCpu(
+        scope: DrawScope,
+        grid: DotScopeGrid,
+        main: ScopeColor,
+        mainCore: ScopeColor,
+        palette: ScopePalette,
+    ) {
+        val width = scope.size.width.toInt()
+        val height = scope.size.height.toInt()
+        if (width < 1 || height < 1) return
+        val key = CpuBaseKey(grid, isDark, highContrast)
+        if (key != baseKey || baseBitmap?.width != width || baseBitmap?.height != height) {
+            val existing = baseBitmap
+            val bitmap = if (existing?.width == width && existing.height == height) existing else Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            baseBitmap = bitmap
+            bitmap.eraseColor(0)
+            paintBase(android.graphics.Canvas(bitmap), grid, palette)
+            baseKey = key
+        }
+        baseBitmap?.let { bitmap ->
+            scope.drawIntoCanvas { canvas ->
+                canvas.nativeCanvas.drawBitmap(bitmap, 0f, 0f, null)
+                paintLit(canvas.nativeCanvas, grid, main, mainCore, palette)
+            }
+        }
+    }
+
+    private fun paintBase(canvas: android.graphics.Canvas, grid: DotScopeGrid, palette: ScopePalette) {
+        val paint = cpuPaint
+        val a0 = (if (isDark) 0.06f else 0.075f) * (if (highContrast) 1.3f else 1f)
+        val rr = min(cornerRadius, min(grid.width, grid.height) * 0.5f)
+        val rad = 0.25f * grid.pitch
+        for (row in 0 until grid.rows) {
+            for (col in 0 until grid.columns) {
+                val cx = grid.originX + (col + 0.5f) * grid.pitch
+                val cy = grid.originY + (row + 0.5f) * grid.pitch
+                val ptX = cx / grid.scale
+                val ptY = cy / grid.scale
+                val mask = roundedBoxMask(ptX, ptY, grid.width, grid.height, rr)
+                val win = windowEdgeFade(ptX, grid.width)
+                val yn = kotlin.math.abs(ptY - grid.height * 0.5f) / (grid.height * 0.5f)
+                val topFade = 1f - 0.7f * smoothstep(0.35f, 0.95f, yn)
+                val alpha = a0 * topFade * mask * win
+                if (alpha <= 0.004f) continue
+                paint.color = rgb(palette.main)
+                paint.alpha = (alpha * 255f).toInt().coerceIn(0, 255)
+                canvas.drawCircle(cx, cy, rad, paint)
+            }
+        }
+        paint.alpha = 255
+    }
+
+    private fun paintLit(
+        canvas: android.graphics.Canvas,
+        grid: DotScopeGrid,
+        main: ScopeColor,
+        mainCore: ScopeColor,
+        palette: ScopePalette,
+    ) {
+        val paint = cpuPaint
+        val dark = isDark
+        val top = if (dark) 0.96f else 1.0f
+        val expBase = (if (dark) 0.9f else 0.75f)
+        val rr = min(cornerRadius, min(grid.width, grid.height) * 0.5f)
+        val cols = grid.columns
+        val rows = grid.rows
+        for (row in 0 until rows) {
+            val baseIndex = row * cols
+            for (col in 0 until cols) {
+                val p = pixels[baseIndex + col]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                if (r == 0 && g == 0) continue
+                val ia = r / 255f * FIELD_SCALE
+                val im = g / 255f * FIELD_SCALE
+                if (max(ia, im) < 0.012f) continue
+                val fresh = (p and 0xFF) / 255f
+                val cx = grid.originX + (col + 0.5f) * grid.pitch
+                val cy = grid.originY + (row + 0.5f) * grid.pitch
+                val ptX = cx / grid.scale
+                val ptY = cy / grid.scale
+                val mask = roundedBoxMask(ptX, ptY, grid.width, grid.height, rr)
+                val win = windowEdgeFade(ptX, grid.width)
+                val vis = mask * win
+                if (vis <= 0.004f) continue
+                val tot = ia + im
+                val pClamped = (1f - (1f - min(ia, 1f)) * (1f - min(im, 1f))).coerceIn(0f, 1f)
+                val a0 = (if (dark) 0.06f else 0.075f) * (if (highContrast) 1.3f else 1f)
+                val yn = kotlin.math.abs(ptY - grid.height * 0.5f) / (grid.height * 0.5f)
+                val topFade = 1f - 0.7f * smoothstep(0.35f, 0.95f, yn)
+                val baseAlpha = a0 * topFade
+                val alpha = baseAlpha + (top - baseAlpha) * max(pClamped, 1e-5f).pow(expBase * mixF(1.4f, 1f, fresh))
+                val rad = (0.25f + 0.17f * max(pClamped, 1e-5f).pow(0.6f)) *
+                    mixF(1f, mixF(0.82f, 1f, fresh), smoothstep(0.03f, 0.2f, pClamped)) * grid.pitch
+                val core = (pClamped * pClamped * 1.1f).coerceIn(0f, 0.9f) * mixF(0.3f, 1f, fresh)
+                val cm = mixColor(main, mainCore, core)
+                val ca = mixColor(palette.alert, palette.alertCore, core)
+                val own = if (tot > 0.02f) ia / tot else 0f
+                val col = mixColor(cm, ca, own)
+                paint.color = rgb(col)
+                paint.alpha = (alpha * vis * 255f).toInt().coerceIn(0, 255)
+                canvas.drawCircle(cx, cy, rad, paint)
+                if (pClamped > 0.05f) {
+                    val halo = 0.22f * pClamped * pClamped * vis
+                    paint.alpha = (halo * 255f).toInt().coerceIn(0, 255)
+                    canvas.drawCircle(cx, cy, rad * 1.7f, paint)
+                }
+            }
+        }
+        paint.alpha = 255
+    }
+
+    private fun roundedBoxMask(ptX: Float, ptY: Float, w: Float, h: Float, rr: Float): Float {
+        val qx = kotlin.math.abs(ptX - w * 0.5f) - (w * 0.5f - rr)
+        val qy = kotlin.math.abs(ptY - h * 0.5f) - (h * 0.5f - rr)
+        val cap = rr - kotlin.math.sqrt(max(qx, 0f) * max(qx, 0f) + max(qy, 0f) * max(qy, 0f)) - min(max(qx, qy), 0f)
+        return smoothstep(2f, 6.5f, cap)
+    }
+
+    private fun windowEdgeFade(x: Float, w: Float): Float {
+        val t = min(x - windowInset, (w - x) - windowInset) / max(windowFade, 1f)
+        return smoothstep(0f, 1f, t)
+    }
+
+    private fun smoothstep(e0: Float, e1: Float, x: Float): Float {
+        val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    private fun mixF(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+
+    private fun mixColor(a: ScopeColor, b: ScopeColor, t: Float): ScopeColor {
+        val k = t.coerceIn(0f, 1f)
+        return ScopeColor(
+            a.r + (b.r - a.r) * k,
+            a.g + (b.g - a.g) * k,
+            a.b + (b.b - a.b) * k,
+            a.a + (b.a - a.a) * k,
+        )
+    }
+
+    private fun rgb(c: ScopeColor): Int = android.graphics.Color.rgb(
+        (c.r * 255f).toInt().coerceIn(0, 255),
+        (c.g * 255f).toInt().coerceIn(0, 255),
+        (c.b * 255f).toInt().coerceIn(0, 255),
+    )
 }
 
 /**

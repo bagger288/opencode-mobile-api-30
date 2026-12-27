@@ -55,6 +55,13 @@ android {
         // Android's per-app language setting lists the languages that have a values-xx folder.
         generateLocaleConfig = true
     }
+    bundle {
+        language {
+            // Every translation ships in the base APK so the in-app language picker works on
+            // Android 11 and 12 without Play Core language splits.
+            enableSplit = false
+        }
+    }
 }
 
 dependencies {

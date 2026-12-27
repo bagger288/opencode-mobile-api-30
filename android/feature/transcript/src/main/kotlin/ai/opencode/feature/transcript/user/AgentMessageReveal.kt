@@ -5,6 +5,8 @@ import ai.opencode.core.ui.OpenCodeTheme
 import ai.opencode.feature.media.TranscriptMetrics
 import ai.opencode.feature.transcript.TranscriptTunables
 import android.graphics.RuntimeShader
+import android.os.Build
+import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -17,9 +19,13 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
 import kotlin.math.max
 import kotlin.math.min
@@ -165,24 +171,54 @@ fun AgentMessageRevealLight(light: Double, corners: UserSurfaceCorners = UserSur
     )
 }
 
-/** The reveal light's shader, drawn into a surface's own bounds (shared by [AgentMessageRevealLight] and the bubble fill). */
-internal class AgentRevealGlow {
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private class AgentRevealGlowShader {
     private val shader = RuntimeShader(AGENT_REVEAL_GLOW_AGSL)
     private val brush = ShaderBrush(shader)
+
+    fun draw(scope: DrawScope, light: Double, corners: UserSurfaceCorners, dark: Boolean, lift: Color, glow: Color) {
+        with(scope) {
+            val full = TranscriptMetrics.bubbleCornerRadius.value
+            val tight = UserMessageRun.tightRadius.value
+            shader.setFloatUniform("size", size.width, size.height)
+            shader.setFloatUniform("radii", full, full, if (corners.top) tight else full, if (corners.bottom) tight else full)
+            shader.setFloatUniform("density", density)
+            shader.setColorUniform("liftIn", lift.toArgb())
+            shader.setColorUniform("glowIn", glow.toArgb())
+            shader.setFloatUniform("fillLift", (AgentMessageReveal.fillLift * light).toFloat())
+            shader.setFloatUniform("innerGlow", (AgentMessageReveal.innerGlow * light).toFloat())
+            drawRect(brush)
+        }
+    }
+}
+
+/** The reveal light's shader, drawn into a surface's own bounds (shared by [AgentMessageRevealLight] and the bubble fill). */
+internal class AgentRevealGlow {
+    private var shader: AgentRevealGlowShader? = null
 
     fun DrawScope.draw(light: Double, corners: UserSurfaceCorners, dark: Boolean) {
         if (light <= 1e-4) return
         val (lift, glow) = AgentMessageReveal.colors(dark)
-        val full = TranscriptMetrics.bubbleCornerRadius.value
-        val tight = UserMessageRun.tightRadius.value
-        shader.setFloatUniform("size", size.width, size.height)
-        shader.setFloatUniform("radii", full, full, if (corners.top) tight else full, if (corners.bottom) tight else full)
-        shader.setFloatUniform("density", density)
-        shader.setColorUniform("liftIn", lift.toArgb())
-        shader.setColorUniform("glowIn", glow.toArgb())
-        shader.setFloatUniform("fillLift", (AgentMessageReveal.fillLift * light).toFloat())
-        shader.setFloatUniform("innerGlow", (AgentMessageReveal.innerGlow * light).toFloat())
-        drawRect(brush)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            (shader ?: AgentRevealGlowShader().also { shader = it }).draw(this, light, corners, dark, lift, glow)
+        } else {
+            val aLift = (AgentMessageReveal.fillLift * light).toFloat().coerceIn(0f, 1f)
+            val aGlow = (AgentMessageReveal.innerGlow * light).toFloat().coerceIn(0f, 1f)
+            val radius = TranscriptMetrics.bubbleCornerRadius.value * density
+            drawRoundRect(color = lift.copy(alpha = aLift), cornerRadius = CornerRadius(radius))
+            if (aGlow > 0f) {
+                val edge = 7f * density
+                if (size.width > edge && size.height > edge) {
+                    drawRoundRect(
+                        color = glow.copy(alpha = aGlow * 0.35f),
+                        topLeft = Offset(edge / 2f, edge / 2f),
+                        size = Size(size.width - edge, size.height - edge),
+                        cornerRadius = CornerRadius((radius - edge / 2f).coerceAtLeast(0f)),
+                        style = Stroke(width = edge),
+                    )
+                }
+            }
+        }
     }
 }
 

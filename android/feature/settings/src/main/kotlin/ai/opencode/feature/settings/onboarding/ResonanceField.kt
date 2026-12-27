@@ -5,7 +5,7 @@ import ai.opencode.core.haptics.FieldHapticEvent
 import ai.opencode.core.haptics.HapticsClient
 import ai.opencode.core.motion.rememberReduceMotion
 import ai.opencode.core.ui.OpenCodeTheme
-import android.graphics.RuntimeShader
+import android.os.Build
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Spacer
@@ -329,15 +329,13 @@ fun ResonanceFieldView(scene: ResonanceFieldScene, input: ResonanceFieldInput, m
             .fillMaxSize()
             .clearAndSetSemantics { }
             .drawWithCache {
-                val ground = RuntimeShader(ResonanceGroundShaderSource)
-                val mark = RuntimeShader(ResonanceMarkShaderSource)
+                val shaders = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) ResonanceFieldShaders() else null
                 onDrawBehind {
                     val nanos = frameNanos.longValue
                     renderer.isDark = currentDark
                     renderer.draw(
                         drawContext.canvas.nativeCanvas,
-                        ground,
-                        mark,
+                        shaders,
                         currentScene,
                         if (nanos == 0L) System.nanoTime() / 1e9 else nanos / 1e9,
                         size.width,

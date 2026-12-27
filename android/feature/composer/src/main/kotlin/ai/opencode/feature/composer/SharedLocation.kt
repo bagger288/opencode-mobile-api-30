@@ -31,6 +31,7 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.location.LocationRequest
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
@@ -381,17 +382,27 @@ private object LiveLocation {
 
     @Suppress("MissingPermission") // Checked in current().
     private fun updates(context: Context, manager: LocationManager) = callbackFlow {
-        val providers = listOf(LocationManager.FUSED_PROVIDER, LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
-            .filter { it in manager.allProviders && manager.isProviderEnabled(it) }
+        val providers = listOfNotNull(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) LocationManager.FUSED_PROVIDER else null,
+            LocationManager.GPS_PROVIDER,
+            LocationManager.NETWORK_PROVIDER,
+        ).filter { it in manager.allProviders && manager.isProviderEnabled(it) }
         if (providers.isEmpty()) {
             close(LocationClientError.Unavailable)
             return@callbackFlow
         }
         val listener = LocationListener { trySend(it) }
-        val request = LocationRequest.Builder(1_000L).setQuality(LocationRequest.QUALITY_HIGH_ACCURACY).build()
         val executor: Executor = context.mainExecutor
-        for (provider in providers) {
-            runCatching { manager.requestLocationUpdates(provider, request, executor, listener) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val request = LocationRequest.Builder(1_000L).setQuality(LocationRequest.QUALITY_HIGH_ACCURACY).build()
+            for (provider in providers) {
+                runCatching { manager.requestLocationUpdates(provider, request, executor, listener) }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            for (provider in providers) {
+                runCatching { manager.requestLocationUpdates(provider, 1_000L, 0f, executor, listener) }
+            }
         }
         awaitClose { manager.removeUpdates(listener) }
     }
@@ -422,18 +433,25 @@ private object LiveLocation {
     private suspend fun reverseGeocode(context: Context, fix: Location): Address? {
         if (!Geocoder.isPresent()) return null
         return withTimeoutOrNull(geocodeTimeout) {
-            suspendCancellableCoroutine { continuation ->
-                runCatching {
-                    Geocoder(context).getFromLocation(fix.latitude, fix.longitude, 1, object : Geocoder.GeocodeListener {
-                        override fun onGeocode(addresses: MutableList<Address>) {
-                            if (continuation.isActive) continuation.resume(addresses.firstOrNull())
-                        }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                suspendCancellableCoroutine { continuation ->
+                    runCatching {
+                        Geocoder(context).getFromLocation(fix.latitude, fix.longitude, 1, object : Geocoder.GeocodeListener {
+                            override fun onGeocode(addresses: MutableList<Address>) {
+                                if (continuation.isActive) continuation.resume(addresses.firstOrNull())
+                            }
 
-                        override fun onError(errorMessage: String?) {
-                            if (continuation.isActive) continuation.resume(null)
-                        }
-                    })
-                }.onFailure { if (continuation.isActive) continuation.resume(null) }
+                            override fun onError(errorMessage: String?) {
+                                if (continuation.isActive) continuation.resume(null)
+                            }
+                        })
+                    }.onFailure { if (continuation.isActive) continuation.resume(null) }
+                }
+            } else {
+                withContext(Dispatchers.IO) {
+                    @Suppress("DEPRECATION")
+                    runCatching { Geocoder(context).getFromLocation(fix.latitude, fix.longitude, 1)?.firstOrNull() }.getOrNull()
+                }
             }
         }
     }

@@ -1,5 +1,7 @@
 package ai.opencode.feature.system.intents
 
+import android.annotation.SuppressLint
+import android.os.Build
 import ai.opencode.core.log.AppLog
 import ai.opencode.core.strings.localized
 import ai.opencode.feature.system.R
@@ -39,6 +41,7 @@ import kotlin.coroutines.resume
  * domain) the server key; only what changed is indexed, sessions that left the list are removed,
  * and a forgotten server's whole namespace goes. Failures are logged and otherwise ignored.
  */
+@SuppressLint("NewApi")
 internal object SystemSearchIndex {
     private const val DATABASE = "opencode-sessions"
     private const val THING = "builtin:Thing"
@@ -50,6 +53,7 @@ internal object SystemSearchIndex {
 
     /** Indexes what changed and removes what left the list (a deletion, or a session that aged out of it). */
     suspend fun index(context: Context, server: SessionDirectory.Server, previous: SessionDirectory.Server?) = lock.withLock {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return@withLock
         val current = server.sessions.mapTo(HashSet()) { it.id }
         val removed = previous?.sessions.orEmpty().map { it.id }.filter { it !in current }
         val unchanged = previous?.sessions.orEmpty().toSet()
@@ -72,6 +76,7 @@ internal object SystemSearchIndex {
 
     /** Removes a forgotten server's sessions. */
     suspend fun remove(context: Context, serverKey: String) = lock.withLock {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return@withLock
         val session = session(context) ?: return@withLock
         val spec = SearchSpec.Builder().addFilterNamespaces(serverKey).build()
         val result = suspendCancellableCoroutine { continuation ->

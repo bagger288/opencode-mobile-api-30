@@ -11,8 +11,12 @@ import android.graphics.Bitmap
 import androidx.core.graphics.createBitmap
 import android.graphics.BitmapShader
 import android.graphics.ColorSpace
+import android.graphics.Paint
+import android.graphics.RadialGradient
 import android.graphics.RuntimeShader
 import android.graphics.Shader
+import android.os.Build
+import androidx.annotation.RequiresApi
 import android.util.Half
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
@@ -25,6 +29,9 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -39,8 +46,11 @@ import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -128,8 +138,7 @@ fun DotScopeView(
             .clearAndSetSemantics {},
     ) {
         @Suppress("UNUSED_EXPRESSION") frame
-        val brush = scope.brush ?: return@Canvas
-        drawRect(brush)
+        scope.drawFrame(this)
     }
 }
 
@@ -187,16 +196,28 @@ class DotScopeRenderer private constructor() {
     var isQuiet = false
         private set
 
-    private val shader = RuntimeShader(DotScopeShaders.dotScopeFragment)
+    private var gpu: DotScopeGpu? = null
     private var grid: DotScopeGrid? = null
     private var field = FloatArray(0)
     private var bitmap: Bitmap? = null
-    private var publishedBitmap: Bitmap? = null
     private var pixels: ByteBuffer? = null
 
     /** The shader brush once a frame has been drawn into it. */
     var brush: ShaderBrush? = null
         private set
+
+    private var cpuGrid: DotScopeGrid? = null
+    private var cpuLive = 0f
+    private var cpuGlowX = 0f
+    private var cpuGlowY = 0f
+    private var cpuBreath = 0f
+    private var cpuIsDark = true
+    private var cpuIsDictation = false
+    private var cpuWindow = FloatArray(4)
+    private var cpuPalette: DotScopePalette.Pearl? = null
+    private var cpuBaseBitmap: Bitmap? = null
+    private var cpuBaseKey: CpuBaseKey? = null
+    private val cpuPaint = Paint().apply { isAntiAlias = true }
 
     /** After a pause the scope resumes where it was instead of fast-forwarding. */
     fun resetClock() {
@@ -209,14 +230,20 @@ class DotScopeRenderer private constructor() {
         if (next != grid) {
             grid = next
             field = FloatArray(max(1, next.count) * 4)
-            val texture = createBitmap(next.columns, next.rows, Bitmap.Config.RGBA_F16, hasAlpha = true, colorSpace = ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB))
-            bitmap = texture
-            pixels = ByteBuffer.allocateDirect(next.columns * next.rows * 8).order(ByteOrder.nativeOrder())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val texture = createBitmap(next.columns, next.rows, Bitmap.Config.RGBA_F16, hasAlpha = true, colorSpace = ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB))
+                bitmap = texture
+                pixels = ByteBuffer.allocateDirect(next.columns * next.rows * 8).order(ByteOrder.nativeOrder())
+            } else {
+                bitmap = null
+                pixels = null
+            }
+            cpuBaseKey = null
         }
         return grid
     }
 
-    private data class FrameState(
+    internal data class FrameState(
         val live: Float, val glow: ScopeVector2, val breath: Float, val insets: ScopeVector2?,
     )
 
@@ -243,7 +270,7 @@ class DotScopeRenderer private constructor() {
                         simulatedGeneration = generation
                     }
                     simulate(grid, nowSeconds, mode, isStill, snapshot)
-                    pack(grid)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) pack(grid)
                     FrameState(simulation.live, simulation.glow, simulation.breath, insets)
                 }
             }
@@ -251,19 +278,270 @@ class DotScopeRenderer private constructor() {
             // withContext. A handoff/reset also rejects an old surface's completed frame.
             if (generation != clockGeneration) return@withLock false
             PerfTrace.section("dot_scope_publish") {
-                pixels?.let { bitmap?.copyPixelsFromBuffer(it) }
-                if (bitmap !== publishedBitmap) {
-                    val input = BitmapShader(checkNotNull(bitmap), Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-                        .apply { filterMode = BitmapShader.FILTER_MODE_NEAREST }
-                    shader.setInputBuffer("field", input)
-                    publishedBitmap = bitmap
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val gpu = gpu ?: DotScopeGpu().also { gpu = it }
+                    brush = gpu.publish(
+                        checkNotNull(bitmap), checkNotNull(pixels), grid, mode, isDark, state,
+                    )
+                } else {
+                    brush = null
+                    publishCpu(grid, mode, isDark, state)
                 }
-                setUniforms(grid, mode, isDark, state)
-                if (brush == null) brush = ShaderBrush(shader)
             }
             true
         }
     }
+
+    private data class CpuBaseKey(
+        val grid: DotScopeGrid,
+        val dark: Boolean,
+        val dictation: Boolean,
+        val window: List<Int>,
+    )
+
+    private fun publishCpu(grid: DotScopeGrid, mode: DotScopeMode, isDark: Boolean, state: FrameState) {
+        cpuGrid = grid
+        cpuLive = state.live
+        cpuGlowX = state.glow.x
+        cpuGlowY = state.glow.y
+        cpuBreath = state.breath
+        cpuIsDark = isDark
+        cpuIsDictation = mode is DotScopeMode.Dictation
+        cpuPalette = DotScopePalette.pearlPalette(isDark)
+        val eased = if (mode is DotScopeMode.Dictation) (state.insets ?: ScopeVector2(mode.leadingInset, mode.trailingInset)) else null
+        cpuWindow = when (mode) {
+            is DotScopeMode.Preview -> floatArrayOf(DotScopeSimulation.windowInset, DotScopeSimulation.windowFade, 0f, 0f)
+            is DotScopeMode.Dictation -> floatArrayOf(eased!!.x, 24f, eased.y, 0f)
+        }
+    }
+
+    fun drawFrame(scope: DrawScope) {
+        val b = brush
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && b != null) {
+            scope.drawRect(b)
+        } else {
+            drawCpu(scope)
+        }
+    }
+
+    private fun drawCpu(scope: DrawScope) {
+        val grid = cpuGrid ?: return
+        val palette = cpuPalette ?: return
+        val pixelWidth = (grid.width * grid.scale).roundToInt()
+        val pixelHeight = (grid.height * grid.scale).roundToInt()
+        if (pixelWidth < 1 || pixelHeight < 1) return
+        val key = CpuBaseKey(
+            grid, cpuIsDark, cpuIsDictation,
+            listOf(
+                (cpuWindow[0] * 4f).toInt(), (cpuWindow[1] * 4f).toInt(),
+                (cpuWindow[2] * 4f).toInt(),
+            ),
+        )
+        if (key != cpuBaseKey || cpuBaseBitmap?.width != pixelWidth || cpuBaseBitmap?.height != pixelHeight) {
+            val bitmap = if (cpuBaseBitmap?.width == pixelWidth && cpuBaseBitmap?.height == pixelHeight) cpuBaseBitmap!! else Bitmap.createBitmap(pixelWidth, pixelHeight, Bitmap.Config.ARGB_8888)
+            cpuBaseBitmap = bitmap
+            bitmap.eraseColor(0)
+            paintBaseCpu(android.graphics.Canvas(bitmap), grid, palette, cpuWindow)
+            cpuBaseKey = key
+        }
+        val base = cpuBaseBitmap ?: return
+        scope.drawIntoCanvas { canvas ->
+            val nc = canvas.nativeCanvas
+            paintGlowCpu(nc, grid, palette)
+            cpuPaint.shader = null
+            cpuPaint.color = android.graphics.Color.WHITE
+            cpuPaint.alpha = ((0.5f + 0.5f * cpuLive).coerceIn(0f, 1f) * 255f).toInt().coerceIn(0, 255)
+            nc.drawBitmap(base, 0f, 0f, cpuPaint)
+            cpuPaint.alpha = 255
+            paintLitCpu(nc, grid, palette)
+        }
+    }
+
+    private fun paintBaseCpu(canvas: android.graphics.Canvas, grid: DotScopeGrid, palette: DotScopePalette.Pearl, window: FloatArray) {
+        val paint = cpuPaint
+        val H = grid.height
+        val W = grid.width
+        val r = min(H * 0.5f, grid.height * 0.5f)
+        val pitch = grid.pitch
+        val scale = grid.scale
+        val dark = cpuIsDark
+        val a0Base = if (dark) 0.06f else 0.075f
+        val rad = 0.25f * pitch * 0.85f
+        for (row in 0 until grid.rows) {
+            for (col in 0 until grid.columns) {
+                val cx = grid.originX + (col + 0.5f) * pitch
+                val cy = grid.originY + (row + 0.5f) * pitch
+                val ptX = cx / scale
+                val ptY = cy / scale
+                val cap = capsuleCap(ptX, ptY, W, H, r)
+                val mask = smoothstep(2f, 6.5f, cap)
+                val win = scopeWindow(ptX, ptY, H, W, window)
+                val yn = kotlin.math.abs(ptY - H * 0.5f) / (H * 0.5f)
+                val topFade = 1f - 0.7f * smoothstep(0.35f, 0.95f, yn)
+                val alpha = a0Base * topFade * mask * win
+                if (alpha <= 0.004f) continue
+                val side = 1f - smoothstep(0.42f, 0.58f, ptX / W)
+                val c = mix3(palette.agent, palette.you, side)
+                paint.color = android.graphics.Color.rgb(channel(c[0]), channel(c[1]), channel(c[2]))
+                paint.alpha = (alpha * 255f).toInt().coerceIn(0, 255)
+                canvas.drawCircle(cx, cy, max(rad, 0.5f), paint)
+            }
+        }
+        paint.alpha = 255
+    }
+
+    private fun paintGlowCpu(canvas: android.graphics.Canvas, grid: DotScopeGrid, palette: DotScopePalette.Pearl) {
+        val H = grid.height
+        val W = grid.width
+        val r = H * 0.5f
+        val scale = grid.scale
+        val dark = cpuIsDark
+        val rest = 0.05f * (0.6f + 0.4f * cpuBreath) * cpuLive
+        val peak = (if (dark) 0.3f else 0.19f) * 0.55f
+        val gy = cpuGlowY + rest
+        val gx = cpuGlowX + rest
+        val yCenter = r * scale
+        val heightPx = (grid.height * scale).toInt().coerceAtLeast(1)
+        if (gx > 0.01f) drawGlowLobe(canvas, palette.you, palette.youCore, 28f * scale, yCenter, W, r, gx, scale, peak, dark, heightPx)
+        if (gy > 0.01f) drawGlowLobe(canvas, palette.agent, palette.agentCore, (W - 28f) * scale, yCenter, W, r, gy, scale, peak, dark, heightPx)
+    }
+
+    private fun drawGlowLobe(
+        canvas: android.graphics.Canvas,
+        base: FloatArray,
+        core: FloatArray,
+        centerX: Float,
+        centerY: Float,
+        W: Float,
+        r: Float,
+        g: Float,
+        scale: Float,
+        peak: Float,
+        dark: Boolean,
+        heightPx: Int,
+    ) {
+        val s = 34f + 36f * g
+        val sy = 0.42f * r * (0.85f + 0.15f * g)
+        val mixT = 0.5f
+        var cr = base[0] + (core[0] - base[0]) * mixT
+        var cg = base[1] + (core[1] - base[1]) * mixT
+        var cb = base[2] + (core[2] - base[2]) * mixT
+        if (!dark) {
+            cr = cr * 1.3f; cg = cg * 1.3f; cb = cb * 1.3f
+            cr = saturate(cr * 1.3f); cg = saturate(cg * 1.3f); cb = saturate(cb * 1.3f)
+        } else {
+            cr = saturate(cr * 1.5f); cg = saturate(cg * 1.5f); cb = saturate(cb * 1.5f)
+        }
+        val a = (min(1f, g) * peak * cpuLive).coerceIn(0f, 1f)
+        if (a <= 0.002f) return
+        val paint = Paint().apply { isAntiAlias = true }
+        val center = android.graphics.Color.argb((a * 255f).toInt().coerceIn(0, 255), channel(cr), channel(cg), channel(cb))
+        val edge = android.graphics.Color.argb(0, channel(cr), channel(cg), channel(cb))
+        paint.shader = RadialGradient(0f, 0f, 3f, intArrayOf(center, edge), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP)
+        canvas.save()
+        canvas.translate(centerX, centerY)
+        canvas.scale((s * scale / 3f), (sy * scale / 3f))
+        canvas.drawCircle(0f, 0f, 3f, paint)
+        canvas.restore()
+    }
+
+    private fun paintLitCpu(canvas: android.graphics.Canvas, grid: DotScopeGrid, palette: DotScopePalette.Pearl) {
+        val paint = cpuPaint
+        val pitch = grid.pitch
+        val scale = grid.scale
+        val H = grid.height
+        val W = grid.width
+        val r = H * 0.5f
+        val dark = cpuIsDark
+        val a0Base = if (dark) 0.06f else 0.075f
+        val top = if (dark) 0.96f else 1.0f
+        val expBase = if (dark) 0.9f else 0.75f
+        val you = palette.you
+        val youCore = palette.youCore
+        val agent = if (cpuIsDictation) palette.you else palette.agent
+        val agentCore = if (cpuIsDictation) palette.youCore else palette.agentCore
+        val cols = grid.columns
+        for (row in 0 until grid.rows) {
+            for (col in 0 until cols) {
+                val i = (row * cols + col) * 4
+                val iu = field[i]
+                val ia = field[i + 1]
+                val tot = iu + ia
+                if (tot < 0.008f) continue
+                val fresh = field[i + 2]
+                val cx = grid.originX + (col + 0.5f) * pitch
+                val cy = grid.originY + (row + 0.5f) * pitch
+                val ptX = cx / scale
+                val ptY = cy / scale
+                val cap = capsuleCap(ptX, ptY, W, H, r)
+                val mask = smoothstep(2f, 6.5f, cap)
+                val win = scopeWindow(ptX, ptY, H, W, cpuWindow)
+                val vis = mask * win * cpuLive
+                if (vis <= 0.004f) continue
+                val P = (1f - (1f - min(iu, 1f)) * (1f - min(ia, 1f))).coerceIn(0f, 1f)
+                val ratio = iu / max(tot, 1e-4f)
+                val yn = kotlin.math.abs(ptY - r) / r
+                val a0 = a0Base * (1f - 0.7f * smoothstep(0.35f, 0.95f, yn))
+                val alpha = a0 + (top - a0) * max(P, 1e-5f).pow(expBase * mixF(1.4f, 1f, fresh))
+                val blur = 1f - win
+                val rad = (0.25f + 0.17f * max(P, 1e-5f).pow(0.6f)) *
+                    mixF(1f, mixF(0.82f, 1f, fresh), smoothstep(0.03f, 0.2f, P)) * pitch * (1f + 0.35f * blur)
+                val core = (P * P * 1.1f).coerceIn(0f, 0.9f) * mixF(0.3f, 1f, fresh)
+                val cyCol = mix3(you, youCore, core)
+                val caCol = mix3(agent, agentCore, core)
+                val side = 1f - smoothstep(0.42f, 0.58f, ptX / W)
+                val own = mixF(side, ratio, smoothstep(0.02f, 0.12f, tot))
+                val col = FloatArray(3) { c ->
+                    val mixed = mixF(caCol[c], cyCol[c], own) + (cyCol[c] - caCol[c]) * (own - 0.5f) * 0.4f
+                    mixed.coerceIn(0f, 1f)
+                }
+                paint.color = android.graphics.Color.rgb(channel(col[0]), channel(col[1]), channel(col[2]))
+                paint.alpha = (alpha * vis * 255f).toInt().coerceIn(0, 255)
+                canvas.drawCircle(cx, cy, max(rad, 0.5f), paint)
+                if (P > 0.08f) {
+                    val halo = 0.22f * P * P * vis
+                    paint.alpha = (halo * 255f).toInt().coerceIn(0, 255)
+                    canvas.drawCircle(cx, cy, rad + pitch * 0.45f, paint)
+                }
+            }
+        }
+        paint.alpha = 255
+    }
+
+    private fun capsuleCap(ptX: Float, ptY: Float, W: Float, H: Float, r: Float): Float {
+        val curve = cpuWindow // only used for shape? bar.w is 0
+        val capEnd = max(kotlin.math.abs(ptX - W * 0.5f) - (W * 0.5f - r), 0f)
+        val dy = ptY - r
+        return r - kotlin.math.sqrt(capEnd * capEnd + dy * dy)
+    }
+
+    private fun scopeWindow(x: Float, y: Float, H: Float, W: Float, window: FloatArray): Float {
+        val r = min(H * 0.5f, H * 0.5f)
+        val dy = max(kotlin.math.abs(y - H * 0.5f) - (H * 0.5f - r), 0f)
+        val rim = r - kotlin.math.sqrt(max(r * r - dy * dy, 0f))
+        val leftInset = window[0]
+        val rightInset = if (window[2] > 0f) window[2] else window[0]
+        val rightFade = max(window[1], 1f)
+        val leftFade = rightFade
+        val tL = ((x - leftInset) / leftFade).coerceIn(0f, 1f)
+        val tR = (((W - x) - rightInset) / rightFade).coerceIn(0f, 1f)
+        val t = min(tL, tR)
+        return t * t * (3f - 2f * t)
+    }
+
+    private fun smoothstep(e0: Float, e1: Float, x: Float): Float {
+        val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    private fun mixF(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+
+    private fun mix3(a: FloatArray, b: FloatArray, t: Float): FloatArray =
+        floatArrayOf(mixF(a[0], b[0], t), mixF(a[1], b[1], t), mixF(a[2], b[2], t))
+
+    private fun channel(x: Float): Int = (x.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+
+    private fun saturate(x: Float): Float = x.coerceIn(0f, 1f)
 
     private fun simulate(
         grid: DotScopeGrid, nowSeconds: Double, mode: DotScopeMode, isStill: Boolean,
@@ -328,37 +606,6 @@ class DotScopeRenderer private constructor() {
         buffer.rewind()
     }
 
-    private fun setUniforms(grid: DotScopeGrid, mode: DotScopeMode, isDark: Boolean, state: FrameState) {
-        val palette = DotScopePalette.pearlPalette(isDark)
-        val isDictation: Boolean
-        val window: FloatArray
-        val bar = floatArrayOf(0f, grid.width, 0f, 0f)
-        val shape = floatArrayOf(grid.height / 2, 0f, 0f, 0f)
-        when (mode) {
-            is DotScopeMode.Preview -> {
-                isDictation = false
-                window = floatArrayOf(DotScopeSimulation.windowInset, DotScopeSimulation.windowFade, 0f, 0f)
-            }
-            is DotScopeMode.Dictation -> {
-                isDictation = true
-                val eased = state.insets ?: ScopeVector2(mode.leadingInset, mode.trailingInset)
-                window = floatArrayOf(eased.x, 24f, eased.y, 0f)
-            }
-        }
-        val glow = state.glow
-        shader.setFloatUniform("grid", grid.pitch, grid.columns.toFloat(), grid.rows.toFloat(), grid.scale)
-        shader.setFloatUniform("origin", grid.originX, grid.originY, grid.width, grid.height)
-        shader.setFloatUniform("state", state.live, if (isDark) 1f else 0f, 1f, 1f)
-        shader.setFloatUniform("window", window)
-        shader.setFloatUniform("glow", glow.x, glow.y, state.breath, state.live)
-        shader.setFloatUniform("you", palette.you)
-        shader.setFloatUniform("youCore", palette.youCore)
-        shader.setFloatUniform("agent", if (isDictation) palette.you else palette.agent)
-        shader.setFloatUniform("agentCore", if (isDictation) palette.youCore else palette.agentCore)
-        shader.setFloatUniform("bar", bar)
-        shader.setFloatUniform("shape", shape)
-    }
-
     companion object {
         /**
          * Builds the shader once off the main thread, so the first scope (a held mic's bar) appears
@@ -366,9 +613,10 @@ class DotScopeRenderer private constructor() {
          * at most once a launch.
          */
         fun prepare() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
             if (prepared) return
             prepared = true
-            Thread { runCatching { RuntimeShader(DotScopeShaders.dotScopeFragment) } }.start()
+            Thread { runCatching { DotScopeGpu.warm() } }.start()
         }
 
         @Volatile
@@ -403,6 +651,66 @@ class DotScopeRenderer private constructor() {
                 return (edge * (0.18 + 0.62 * syllables)).toFloat()
             }
             return turn(0.2, 2.3, 0.7) to turn(2.9, 3.0, 2.1)
+        }
+    }
+}
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private class DotScopeGpu {
+    private val shader = RuntimeShader(DotScopeShaders.dotScopeFragment)
+    private var publishedBitmap: Bitmap? = null
+    private var brush: ShaderBrush? = null
+
+    fun publish(
+        bitmap: Bitmap,
+        pixels: ByteBuffer,
+        grid: DotScopeGrid,
+        mode: DotScopeMode,
+        isDark: Boolean,
+        state: DotScopeRenderer.FrameState,
+    ): ShaderBrush {
+        bitmap.copyPixelsFromBuffer(pixels)
+        if (bitmap !== publishedBitmap) {
+            val input = BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                .apply { filterMode = BitmapShader.FILTER_MODE_NEAREST }
+            shader.setInputBuffer("field", input)
+            publishedBitmap = bitmap
+        }
+        val palette = DotScopePalette.pearlPalette(isDark)
+        val isDictation: Boolean
+        val window: FloatArray
+        val bar = floatArrayOf(0f, grid.width, 0f, 0f)
+        val shape = floatArrayOf(grid.height / 2, 0f, 0f, 0f)
+        when (mode) {
+            is DotScopeMode.Preview -> {
+                isDictation = false
+                window = floatArrayOf(DotScopeSimulation.windowInset, DotScopeSimulation.windowFade, 0f, 0f)
+            }
+            is DotScopeMode.Dictation -> {
+                isDictation = true
+                val eased = state.insets ?: ScopeVector2(mode.leadingInset, mode.trailingInset)
+                window = floatArrayOf(eased.x, 24f, eased.y, 0f)
+            }
+        }
+        val glow = state.glow
+        shader.setFloatUniform("grid", grid.pitch, grid.columns.toFloat(), grid.rows.toFloat(), grid.scale)
+        shader.setFloatUniform("origin", grid.originX, grid.originY, grid.width, grid.height)
+        shader.setFloatUniform("state", state.live, if (isDark) 1f else 0f, 1f, 1f)
+        shader.setFloatUniform("window", window)
+        shader.setFloatUniform("glow", glow.x, glow.y, state.breath, state.live)
+        shader.setFloatUniform("you", palette.you)
+        shader.setFloatUniform("youCore", palette.youCore)
+        shader.setFloatUniform("agent", if (isDictation) palette.you else palette.agent)
+        shader.setFloatUniform("agentCore", if (isDictation) palette.youCore else palette.agentCore)
+        shader.setFloatUniform("bar", bar)
+        shader.setFloatUniform("shape", shape)
+        if (brush == null) brush = ShaderBrush(shader)
+        return brush!!
+    }
+
+    companion object {
+        fun warm() {
+            RuntimeShader(DotScopeShaders.dotScopeFragment)
         }
     }
 }

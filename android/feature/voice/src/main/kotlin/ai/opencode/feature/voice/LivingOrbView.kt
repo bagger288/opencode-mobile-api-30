@@ -6,8 +6,14 @@ import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.ColorSpace
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.RuntimeShader
 import android.graphics.Shader
+import android.os.Build
+import androidx.annotation.RequiresApi
 import android.util.Half
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
@@ -23,6 +29,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -34,6 +43,7 @@ import androidx.lifecycle.compose.currentStateAsState
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
@@ -147,8 +157,7 @@ fun LivingOrbView(config: LivingOrbConfig, modifier: Modifier = Modifier, isHidd
             .clearAndSetSemantics {},
     ) {
         @Suppress("UNUSED_EXPRESSION") frame
-        val brush = renderer.brush ?: return@Canvas
-        drawRect(brush)
+        renderer.drawFrame(this)
     }
 }
 
@@ -159,7 +168,10 @@ fun LivingOrbView(config: LivingOrbConfig, modifier: Modifier = Modifier, isHidd
  * Android: the cell kernel runs on the CPU and its cells reach the shader as a half-float bitmap.
  */
 class WispOrbRenderer private constructor() {
-    private val shader = RuntimeShader(WispOrbShaders.wispOrbFragment)
+    private var gpu: WispOrbGpu? = null
+    private var lastUniforms: WispOrbUniforms? = null
+    private val cpuPaint = Paint().apply { isAntiAlias = true }
+    private val cpuPath = Path()
     private val sim = WispOrbSim()
     private var columns = 0
     /** Each cell's fast and slow phosphor for both voices, kept between frames. */
@@ -190,16 +202,22 @@ class WispOrbRenderer private constructor() {
 
     /** New buffers, every LED dark, only when the lattice changes. */
     private fun prepare(next: Int) {
-        if (next == columns && bitmap != null) return
-        val count = max(1, next * next)
+        val cols = max(1, next)
+        if (cols == columns) return
+        val count = cols * cols
         phosphor = FloatArray(count * 4)
         cells = FloatArray(count * WispOrbCells.floatsPerCell)
-        val texture = createBitmap(max(1, 2 * next), max(1, next), Bitmap.Config.RGBA_F16, hasAlpha = true, colorSpace = ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB))
-        bitmap = texture
-        pixels = ByteBuffer.allocateDirect(max(1, 2 * next) * max(1, next) * 8).order(ByteOrder.nativeOrder())
-        val input = BitmapShader(texture, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply { filterMode = BitmapShader.FILTER_MODE_NEAREST }
-        shader.setInputBuffer("cells", input)
-        columns = next
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val texture = createBitmap(2 * cols, cols, Bitmap.Config.RGBA_F16, hasAlpha = true, colorSpace = ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB))
+            bitmap = texture
+            pixels = ByteBuffer.allocateDirect(2 * cols * cols * 8).order(ByteOrder.nativeOrder())
+            val gpu = gpu ?: WispOrbGpu().also { gpu = it }
+            gpu.setInput(texture)
+        } else {
+            bitmap = null
+            pixels = null
+        }
+        columns = cols
         brush = null
     }
 
@@ -240,14 +258,185 @@ class WispOrbRenderer private constructor() {
             traces[i * 4 + 3] = sim.agentTrace.newestHarmonic(i)
         }
         WispOrbCells.evaluate(uniforms.data, phosphor, traces, cells)
-        upload()
-        for ((name, slot) in WispOrbShaders.rasterSlots) {
-            val o = slot * 4
-            shader.setFloatUniform(name, uniforms.data[o], uniforms.data[o + 1], uniforms.data[o + 2], uniforms.data[o + 3])
+        lastUniforms = uniforms
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            upload()
+            val gpu = gpu ?: WispOrbGpu().also { gpu = it }
+            brush = gpu.publish(uniforms)
+        } else {
+            brush = null
         }
-        if (brush == null) brush = ShaderBrush(shader)
         return true
     }
+
+    fun drawFrame(scope: DrawScope) {
+        val b = brush
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && b != null) {
+            scope.drawRect(b)
+        } else {
+            drawCpu(scope)
+        }
+    }
+
+    private fun drawCpu(scope: DrawScope) {
+        val u = lastUniforms?.data ?: return
+        val cols = columns
+        if (cols <= 0) return
+        val grid = 0
+        val tintBase = 5
+        val tintCore = 6
+        val mixB = 4
+        val view = 59
+        val glow = 60
+        val clipRect = 61
+        val clipShape = 62
+        val ppp = u[view * 4 + 2]
+        if (ppp <= 0f) return
+        val cx = u[view * 4]
+        val cy = u[view * 4 + 1]
+        val radius = u[grid * 4 + 2]
+        val pitch = u[grid * 4 + 1]
+        fun comp(slot: Int, i: Int) = u[slot * 4 + i]
+        val muted = comp(mixB, 1).coerceIn(0f, 1f)
+        val confirm = comp(mixB, 0).coerceIn(0f, 1f)
+        val aa = comp(view, 3)
+        val shadowDrop = comp(glow, 3)
+        val corner = comp(clipShape, 0)
+        val clipLeft = comp(clipRect, 0)
+        val clipTop = comp(clipRect, 1)
+        val clipRight = comp(clipRect, 2)
+        val clipBottom = comp(clipRect, 3)
+
+        scope.drawIntoCanvas { canvas ->
+            val nc = canvas.nativeCanvas
+            val paint = cpuPaint
+            paint.shader = null
+            nc.save()
+            if (corner >= 0f) {
+                cpuPath.reset()
+                cpuPath.addRoundRect(RectF(clipLeft, clipTop, clipRight, clipBottom), corner, corner, Path.Direction.CW)
+                nc.clipPath(cpuPath)
+            }
+
+            // Shadow
+            val shadowCy = cy + shadowDrop * ppp
+            val outer = (radius + 9.8f) * ppp
+            val inner = max(radius - 14.4f, 0f) * ppp
+            val innerStop = if (outer > 0f) (inner / outer).coerceIn(0f, 1f) else 0f
+            paint.shader = RadialGradient(
+                cx, shadowCy, max(outer, 1f),
+                intArrayOf(argb(0.42f, 0f, 0f, 0f), argb(0.42f, 0f, 0f, 0f), argb(0f, 0f, 0f, 0f)),
+                floatArrayOf(0f, innerStop, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            nc.drawCircle(cx, shadowCy, max(outer, 1f), paint)
+
+            // Plate
+            val pr = mixF(15f / 255f, 44f / 255f, confirm * 0.65f)
+            val pg = mixF(16f / 255f, 16f / 255f, confirm * 0.65f)
+            val pb = mixF(20f / 255f, 18f / 255f, confirm * 0.65f)
+            val plateR = mixF(pr, 26f / 255f, muted)
+            val plateG = mixF(pg, 14f / 255f, muted)
+            val plateB = mixF(pb, 16f / 255f, muted)
+            paint.shader = null
+            paint.color = argb(0.94f, plateR, plateG, plateB)
+            nc.drawCircle(cx, cy, radius * ppp, paint)
+
+            // Inside lens
+            nc.save()
+            val lensPath = Path()
+            if (radius * ppp > 0f) {
+                lensPath.addCircle(cx, cy, max(radius * ppp - aa * 0.5f, 0f), Path.Direction.CW)
+                nc.clipPath(lensPath)
+            }
+            val glowStrength = comp(glow, 0)
+            val glowReach = comp(glow, 1)
+            if (glowStrength > 0.004f && glowReach > 0f) {
+                val midR = mixF(comp(tintBase, 0), comp(tintCore, 0), 0.5f)
+                val midG = mixF(comp(tintBase, 1), comp(tintCore, 1), 0.5f)
+                val midB = mixF(comp(tintBase, 2), comp(tintCore, 2), 0.5f)
+                val edgeR = comp(tintBase, 0)
+                val edgeG = comp(tintBase, 1)
+                val edgeB = comp(tintBase, 2)
+                paint.shader = RadialGradient(
+                    cx, cy, max(glowReach * ppp, 1f),
+                    intArrayOf(
+                        argb(glowStrength, midR, midG, midB),
+                        argb(glowStrength * 0.25f, edgeR, edgeG, edgeB),
+                        argb(0f, edgeR, edgeG, edgeB),
+                    ),
+                    floatArrayOf(0f, 0.5f, 1f),
+                    Shader.TileMode.CLAMP,
+                )
+                nc.drawCircle(cx, cy, glowReach * ppp, paint)
+                paint.shader = null
+            }
+
+            // Dots
+            val off = (cols - 1) * 0.5f
+            for (gy in 0 until cols) {
+                for (gx in 0 until cols) {
+                    val c8 = (gy * cols + gx) * WispOrbCells.floatsPerCell
+                    val dotR = cells[c8]
+                    val dotA = cells[c8 + 2]
+                    val haloA = cells[c8 + 3]
+                    if (dotA <= 0f && haloA <= 0f) continue
+                    val x = cx + (gx - off) * pitch * ppp
+                    val y = cy + (gy - off) * pitch * ppp
+                    val cr = cells[c8 + 4]
+                    val cg = cells[c8 + 5]
+                    val cb = cells[c8 + 6]
+                    if (haloA > 0f) {
+                        val haloR = if (haloA > 0f) 2f * dotR else dotR
+                        paint.color = argb(haloA, cr, cg, cb)
+                        nc.drawCircle(x, y, max(haloR * ppp, 0.5f), paint)
+                    }
+                    if (dotA > 0f) {
+                        paint.color = argb(dotA, cr, cg, cb)
+                        nc.drawCircle(x, y, max(dotR * ppp, 0.5f), paint)
+                    }
+                }
+            }
+            nc.restore()
+
+            // Rim light and mute ring
+            val live = 1f - muted
+            if (live > 1e-3f) {
+                val rimUser = comp(11, 0).coerceIn(0f, 1f)
+                val rimAgent = comp(11, 1).coerceIn(0f, 1f)
+                val leftR = mixF(comp(tintBase, 0), 0.60f, 0.75f * rimUser)
+                val leftG = mixF(comp(tintBase, 1), 0.90f, 0.75f * rimUser)
+                val leftB = mixF(comp(tintBase, 2), 0.98f, 0.75f * rimUser)
+                val rightR = mixF(comp(tintBase, 0), 0.44f, 0.75f * rimAgent)
+                val rightG = mixF(comp(tintBase, 1), 0.91f, 0.75f * rimAgent)
+                val rightB = mixF(comp(tintBase, 2), 0.68f, 0.75f * rimAgent)
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = max(0.9f * ppp, 1f)
+                paint.color = argb(0.36f * live, (leftR + rightR) * 0.5f, (leftG + rightG) * 0.5f, (leftB + rightB) * 0.5f)
+                nc.drawCircle(cx, cy, max(radius * ppp, 0.5f), paint)
+                paint.style = Paint.Style.FILL
+            }
+            if (muted > 1e-3f) {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = max(1.5f * ppp, 1f)
+                paint.color = argb(0.55f * muted, 248f / 255f, 113f / 255f, 113f / 255f)
+                nc.drawCircle(cx, cy, max(radius * ppp, 0.5f), paint)
+                paint.style = Paint.Style.FILL
+            }
+            paint.alpha = 255
+            paint.color = android.graphics.Color.WHITE
+            nc.restore()
+        }
+    }
+
+    private fun argb(alpha: Float, r: Float, g: Float, b: Float): Int {
+        val a = (alpha.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+        return (a shl 24) or (channel(r) shl 16) or (channel(g) shl 8) or channel(b)
+    }
+
+    private fun channel(x: Float): Int = (x.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+
+    private fun mixF(a: Float, b: Float, t: Float): Float = a + (b - a) * t
 
     /**
      * The disc's centre and scale in the drawable. A bloom's circle is the lens (the glass around it
@@ -347,5 +536,25 @@ object LivingOrbVoiceSignal {
     private fun smooth(x: Double): Double {
         val t = max(0.0, min(1.0, x))
         return t * t * (3 - 2 * t)
+    }
+}
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private class WispOrbGpu {
+    private val shader = RuntimeShader(WispOrbShaders.wispOrbFragment)
+    private val brush = ShaderBrush(shader)
+
+    fun setInput(texture: Bitmap) {
+        val input = BitmapShader(texture, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            .apply { filterMode = BitmapShader.FILTER_MODE_NEAREST }
+        shader.setInputBuffer("cells", input)
+    }
+
+    fun publish(uniforms: WispOrbUniforms): ShaderBrush {
+        for ((name, slot) in WispOrbShaders.rasterSlots) {
+            val o = slot * 4
+            shader.setFloatUniform(name, uniforms.data[o], uniforms.data[o + 1], uniforms.data[o + 2], uniforms.data[o + 3])
+        }
+        return brush
     }
 }

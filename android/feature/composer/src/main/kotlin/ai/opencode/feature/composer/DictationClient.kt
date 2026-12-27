@@ -247,6 +247,8 @@ class DictationEngine(
      * of downloading it; a press loads with `install` true.
      */
     val loadModel: suspend (install: Boolean) -> DictationModel,
+    /** Whether the recognizer consumes the app's captured audio; before Android 13 it uses the microphone itself. */
+    val streamsAudio: Boolean = true,
 ) {
     companion object {
         fun live(context: Context, audio: DictationAudio, permission: DictationPermissionClient): DictationEngine {
@@ -266,6 +268,7 @@ class DictationEngine(
                 startCapture = { input, onEvent -> LiveCapture.start(context, audio, input, onEvent) },
                 releaseSession = { end, owner -> audio.release(end, owner) },
                 loadModel = { install -> speech.loadedModel(install).model() },
+                streamsAudio = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
             )
         }
     }
@@ -479,8 +482,8 @@ private class SpeechSetup(private val context: Context) {
     suspend fun loadedModel(install: Boolean): LoadedSpeech {
         val (language, onDevice, isInstallFallback) = setup(install)
         return withContext(Dispatchers.Main) {
-            val recognizer = if (onDevice) {
-                SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+            val recognizer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && onDevice) {
+                SpeechSupportApi.createOnDevice(context)
             } else {
                 SpeechRecognizer.createSpeechRecognizer(context)
             }
@@ -494,17 +497,22 @@ private class SpeechSetup(private val context: Context) {
      */
     private suspend fun setup(install: Boolean): Language = mutex.withLock {
         resolved?.let { return it }
-        val onDevice = withContext(Dispatchers.Main) { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }
+        val onDevice = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            withContext(Dispatchers.Main) { SpeechSupportApi.isOnDeviceAvailable(context) }
         val available = withContext(Dispatchers.Main) { SpeechRecognizer.isRecognitionAvailable(context) }
         if (!onDevice && !available) throw DictationError.LocaleUnsupported()
-        val support = withTimeoutOrNull(INSTALL_WAIT) { support(onDevice) }
+        val support = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            withTimeoutOrNull(INSTALL_WAIT) { SpeechSupportApi.support(context, onDevice, mainExecutor) }
+        } else {
+            null
+        }
         val supported = when {
             support == null -> null
-            onDevice -> support.installedOnDeviceLanguages + support.pendingOnDeviceLanguages + support.supportedOnDeviceLanguages
-            else -> support.onlineLanguages + support.installedOnDeviceLanguages
+            onDevice -> support.installedOnDevice + support.pendingOnDevice + support.supportedOnDevice
+            else -> support.online + support.installedOnDevice
         }
         val language = bestLocale(supported)
-        val needsInstall = onDevice && support != null && language !in support.installedOnDeviceLanguages
+        val needsInstall = onDevice && support != null && language !in support.installedOnDevice
         // Warming up never downloads: `triggerModelDownload` shows a system
         // dialog, which belongs to the press that needs the language.
         if (needsInstall && !install) throw DictationModelNotInstalled()
@@ -517,37 +525,13 @@ private class SpeechSetup(private val context: Context) {
         result
     }
 
-    /** What the recognizer supports, or nil when it can't say (dictation then tries the current language). */
-    private suspend fun support(onDevice: Boolean): RecognitionSupport? = withContext(Dispatchers.Main) {
-        val recognizer = if (onDevice) SpeechRecognizer.createOnDeviceSpeechRecognizer(context) else SpeechRecognizer.createSpeechRecognizer(context)
-        try {
-            suspendCancellableCoroutine { continuation ->
-                recognizer.checkRecognitionSupport(
-                    Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH),
-                    mainExecutor,
-                    object : RecognitionSupportCallback {
-                        override fun onSupportResult(recognitionSupport: RecognitionSupport) {
-                            if (continuation.isActive) continuation.resume(recognitionSupport)
-                        }
-
-                        override fun onError(error: Int) {
-                            if (continuation.isActive) continuation.resume(null)
-                        }
-                    },
-                )
-            }
-        } finally {
-            recognizer.destroy()
-        }
-    }
-
     /** Downloads the on-device model for [language]: true installed, null scheduled, false when it won't be there. */
     private suspend fun install(language: String): Boolean? = withContext(Dispatchers.Main) {
-        val recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return@withContext null
+        val recognizer = SpeechSupportApi.createOnDevice(context)
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
         try {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                // Android 13 has no download listener: request it and let awaitInstalled poll.
                 recognizer.triggerModelDownload(intent)
                 null
             } else {
@@ -565,16 +549,17 @@ private class SpeechSetup(private val context: Context) {
      * after [INSTALL_GRACE].
      */
     private suspend fun awaitInstalled(language: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
         val started = SystemClock.uptimeMillis()
         while (true) {
             val elapsed = (SystemClock.uptimeMillis() - started).milliseconds
             delay(INSTALL_POLL)
-            val support = support(onDevice = true) ?: break
-            if (support.installedOnDeviceLanguages.any { it.equals(language, ignoreCase = true) }) {
+            val support = SpeechSupportApi.support(context, onDevice = true, mainExecutor) ?: break
+            if (support.installedOnDevice.any { it.equals(language, ignoreCase = true) }) {
                 AppLog.voice.info("dictation_language_installed waited=${elapsed.inWholeMilliseconds}ms")
                 return true
             }
-            val pending = support.pendingOnDeviceLanguages.any { it.equals(language, ignoreCase = true) }
+            val pending = support.pendingOnDevice.any { it.equals(language, ignoreCase = true) }
             if (!pending && elapsed > INSTALL_GRACE) break
         }
         AppLog.voice.notice("dictation_language_not_installed")
@@ -595,6 +580,51 @@ private class SpeechSetup(private val context: Context) {
         val INSTALL_POLL = 1.seconds
         val INSTALL_GRACE = 15.seconds
         val INSTALL_WAIT = 5.minutes
+    }
+}
+
+private data class SpeechLanguages(
+    val online: List<String>,
+    val installedOnDevice: List<String>,
+    val pendingOnDevice: List<String>,
+    val supportedOnDevice: List<String>,
+)
+
+/** Recognition support queries exist on API 33+. */
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private object SpeechSupportApi {
+    fun isOnDeviceAvailable(context: Context): Boolean = SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+
+    fun createOnDevice(context: Context): SpeechRecognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+
+    suspend fun support(context: Context, onDevice: Boolean, executor: Executor): SpeechLanguages? = withContext(Dispatchers.Main) {
+        val recognizer = if (onDevice) SpeechRecognizer.createOnDeviceSpeechRecognizer(context) else SpeechRecognizer.createSpeechRecognizer(context)
+        try {
+            suspendCancellableCoroutine { continuation ->
+                recognizer.checkRecognitionSupport(
+                    Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH),
+                    executor,
+                    object : RecognitionSupportCallback {
+                        override fun onSupportResult(recognitionSupport: RecognitionSupport) {
+                            if (continuation.isActive) continuation.resume(
+                                SpeechLanguages(
+                                    online = recognitionSupport.onlineLanguages,
+                                    installedOnDevice = recognitionSupport.installedOnDeviceLanguages,
+                                    pendingOnDevice = recognitionSupport.pendingOnDeviceLanguages,
+                                    supportedOnDevice = recognitionSupport.supportedOnDeviceLanguages,
+                                ),
+                            )
+                        }
+
+                        override fun onError(error: Int) {
+                            if (continuation.isActive) continuation.resume(null)
+                        }
+                    },
+                )
+            }
+        } finally {
+            recognizer.destroy()
+        }
     }
 }
 
@@ -629,10 +659,14 @@ private class LoadedSpeech(
     private var readEnd: ParcelFileDescriptor? = null
     private var writer: PipeWriter? = null
     private var destroyed = false
+    private val streamsAudio = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
 
     fun model(): DictationModel = DictationModel(
         start = { input, format -> withContext(Dispatchers.Main) { start(input, format) } },
-        finish = { done.await() },
+        finish = {
+            if (!streamsAudio) withContext(Dispatchers.Main) { if (!destroyed) recognizer.stopListening() }
+            done.await()
+        },
         isInstallFallback = isInstallFallback,
         cancel = {
             withContext(Dispatchers.Main) {
@@ -646,24 +680,30 @@ private class LoadedSpeech(
     private fun start(input: DictationInput, format: DictationAudioFormat): ReceiveChannel<DictationResult> {
         val channel = Channel<DictationResult>(Channel.UNLIMITED)
         results = channel
-        val (read, write) = ParcelFileDescriptor.createPipe().let { it[0] to it[1] }
-        readEnd = read
-        val writer = PipeWriter(write).also { this.writer = it }
         recognizer.setRecognitionListener(Listener(channel))
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
             .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) streamAudio(intent, input, format)
+        recognizer.startListening(intent)
+        return channel
+    }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun streamAudio(intent: Intent, input: DictationInput, format: DictationAudioFormat) {
+        val (read, write) = ParcelFileDescriptor.createPipe().let { it[0] to it[1] }
+        readEnd = read
+        val writer = PipeWriter(write).also { this.writer = it }
+        intent
             .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, read)
             .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
             .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
             .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, TARGET.sampleRate)
             // One session for the whole recording: it ends with the audio.
             .putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
-        recognizer.startListening(intent)
         input.connect(BufferConverter(format, TARGET), writer)
-        return channel
     }
 
     /** Ends the results (with [failure], if any) and lets the recognizer go. Main thread. */
@@ -692,12 +732,14 @@ private class LoadedSpeech(
             channel.trySend(DictationResult(spaced(text), isFinal = false))
         }
 
+        @RequiresApi(Build.VERSION_CODES.TIRAMISU)
         override fun onSegmentResults(segmentResults: Bundle) {
             val text = text(segmentResults)?.takeIf { it.isNotBlank() } ?: return
             channel.trySend(DictationResult(spaced(text), isFinal = true))
             hasFinal = true
         }
 
+        @RequiresApi(Build.VERSION_CODES.TIRAMISU)
         override fun onEndOfSegmentedSession() = end(null)
 
         override fun onResults(results: Bundle?) {
@@ -724,7 +766,9 @@ private class LoadedSpeech(
 
         override fun onReadyForSpeech(params: Bundle?) = Unit
         override fun onBeginningOfSpeech() = Unit
-        override fun onRmsChanged(rmsdB: Float) = Unit
+        override fun onRmsChanged(rmsdB: Float) {
+            if (!streamsAudio) DictationLevels.set((rmsdB + 48f) / 36f)
+        }
         override fun onBufferReceived(buffer: ByteArray?) = Unit
         override fun onEndOfSpeech() = Unit
         override fun onEvent(eventType: Int, params: Bundle?) = Unit

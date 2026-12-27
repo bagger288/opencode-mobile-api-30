@@ -7,6 +7,7 @@ import ai.opencode.core.ui.OpenCodeFonts
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.FrameMetrics
@@ -75,7 +76,7 @@ private class PerfSampler(private val window: Window, private val recomposer: Re
 
     private val frameListener = Window.OnFrameMetricsAvailableListener { _, metrics, _ ->
         val total = metrics.getMetric(FrameMetrics.TOTAL_DURATION)
-        val deadline = metrics.getMetric(FrameMetrics.DEADLINE)
+        val deadline = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) metrics.getMetric(FrameMetrics.DEADLINE) else 0L
         frames += 1
         if (deadline > 0 && total > deadline) janky += 1
         if (total > worstNs) worstNs = total

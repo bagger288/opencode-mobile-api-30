@@ -19,10 +19,12 @@ import android.media.AudioPlaybackConfiguration
 import android.media.AudioRecord
 import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -764,11 +766,36 @@ private object LiveDictationAudioEvents {
         AudioManager.MODE_IN_COMMUNICATION,
         AudioManager.MODE_RINGTONE,
         AudioManager.MODE_CALL_SCREENING,
-        AudioManager.MODE_CALL_REDIRECT,
-        AudioManager.MODE_COMMUNICATION_REDIRECT,
     )
 
-    fun isCallMode(mode: Int): Boolean = mode in callModes
+    fun isCallMode(mode: Int): Boolean {
+        if (mode in callModes) return true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        return isRedirectCallMode(mode)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun isRedirectCallMode(mode: Int): Boolean =
+        mode == AudioManager.MODE_CALL_REDIRECT || mode == AudioManager.MODE_COMMUNICATION_REDIRECT
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun observeCallModes(audioManager: AudioManager, main: Handler, onCallMode: () -> Unit) {
+        audioManager.addOnModeChangedListener(Executor(main::post)) { mode ->
+            if (isCallMode(mode)) onCallMode()
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    fun listenForCallModes(audioManager: AudioManager, main: Handler, onCallMode: () -> Unit): AudioManager.OnModeChangedListener {
+        val listener = AudioManager.OnModeChangedListener { mode -> if (isCallMode(mode)) onCallMode() }
+        audioManager.addOnModeChangedListener(Executor(main::post), listener)
+        return listener
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    fun stopListeningForCallModes(audioManager: AudioManager, listener: AudioManager.OnModeChangedListener) {
+        audioManager.removeOnModeChangedListener(listener)
+    }
 
     fun observe(context: Context, handler: (DictationAudioEvent) -> Unit) {
         val application = context.applicationContext as? Application
@@ -803,8 +830,8 @@ private object LiveDictationAudioEvents {
             }
         }, main)
         // A call taking the audio.
-        audioManager.addOnModeChangedListener(Executor(main::post)) { mode ->
-            if (isCallMode(mode)) handler(DictationAudioEvent.InterruptionBegan)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            observeCallModes(audioManager, main) { handler(DictationAudioEvent.InterruptionBegan) }
         }
         // Devices coming and going.
         audioManager.registerAudioDeviceCallback(object : AudioDeviceCallback() {
@@ -896,10 +923,11 @@ object LiveCapture {
             if (previous != null && id != previous) onEvent(DictationCaptureEvent.Interrupted)
         }
         record.addOnRoutingChangedListener(routing, main)
-        val modes = AudioManager.OnModeChangedListener { mode ->
-            if (LiveDictationAudioEvents.isCallMode(mode)) onEvent(DictationCaptureEvent.Interrupted)
+        val modes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            LiveDictationAudioEvents.listenForCallModes(audioManager, main) { onEvent(DictationCaptureEvent.Interrupted) }
+        } else {
+            null
         }
-        audioManager.addOnModeChangedListener(Executor(main::post), modes)
         val recordings = object : AudioManager.AudioRecordingCallback() {
             override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
                 val mine = configs.firstOrNull { it.clientAudioSessionId == record.audioSessionId } ?: return
@@ -916,7 +944,9 @@ object LiveCapture {
             },
             removeObservers = {
                 record.removeOnRoutingChangedListener(routing)
-                audioManager.removeOnModeChangedListener(modes)
+                if (modes != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    LiveDictationAudioEvents.stopListeningForCallModes(audioManager, modes)
+                }
                 audioManager.unregisterAudioRecordingCallback(recordings)
             },
         )

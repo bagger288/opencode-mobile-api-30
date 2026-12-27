@@ -19,6 +19,8 @@ import android.window.BackEvent
 import android.window.OnBackAnimationCallback
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import androidx.activity.compose.BackHandler
+import androidx.annotation.RequiresApi
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -1557,6 +1559,16 @@ private fun StatusBarEffect(controller: MediaViewerController) {
  */
 @Composable
 internal fun MediaBackHandler(enabled: Boolean, onBack: () -> Unit) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        MediaBackHandlerApi33(enabled, onBack)
+    } else {
+        BackHandler(enabled = enabled, onBack = onBack)
+    }
+}
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+@Composable
+private fun MediaBackHandlerApi33(enabled: Boolean, onBack: () -> Unit) {
     val activity = LocalContext.current.findActivity() ?: return
     val currentOnBack by rememberUpdatedState(onBack)
     DisposableEffect(activity, enabled) {
@@ -1574,6 +1586,22 @@ internal fun MediaBackHandler(enabled: Boolean, onBack: () -> Unit) {
  */
 @Composable
 internal fun MediaPredictiveBackHandler(
+    enabled: Boolean,
+    onStarted: () -> Unit,
+    onProgressed: (progress: Float, fromRightEdge: Boolean) -> Unit,
+    onCancelled: () -> Unit,
+    onInvoked: () -> Unit,
+) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        MediaPredictiveBackHandlerApi33(enabled, onStarted, onProgressed, onCancelled, onInvoked)
+    } else {
+        BackHandler(enabled = enabled, onBack = onInvoked)
+    }
+}
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+@Composable
+private fun MediaPredictiveBackHandlerApi33(
     enabled: Boolean,
     onStarted: () -> Unit,
     onProgressed: (progress: Float, fromRightEdge: Boolean) -> Unit,

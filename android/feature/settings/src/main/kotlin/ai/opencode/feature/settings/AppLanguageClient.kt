@@ -3,10 +3,14 @@ package ai.opencode.feature.settings
 import ai.opencode.core.dependencies.AppContext
 import ai.opencode.core.dependencies.DependencyKey
 import ai.opencode.core.dependencies.dependency
+import ai.opencode.core.localization.AppLocale
+import ai.opencode.core.scene.ActiveScene
 import android.app.LocaleConfig
 import android.app.LocaleManager
 import android.icu.util.ULocale
+import android.os.Build
 import android.os.LocaleList
+import androidx.annotation.RequiresApi
 import java.text.Normalizer
 import java.util.Locale
 
@@ -27,34 +31,53 @@ class AppLanguageClient(
     companion object Key : DependencyKey<AppLanguageClient> {
         override val liveValue: AppLanguageClient by lazy {
             val context = dependency(AppContext)
-            val manager = context.getSystemService(LocaleManager::class.java)
-            AppLanguageClient(
-                supported = {
-                    val locales = LocaleConfig(context).supportedLocales
-                    val list = mutableListOf<Locale>()
-                    if (locales != null) {
-                        for (index in 0 until locales.size()) list.add(locales.get(index))
-                    }
-                    list
-                },
-                current = {
-                    val locales = manager.applicationLocales
-                    if (locales.isEmpty) null else locales.get(0)
-                },
-                systemLocales = {
-                    val locales = manager.systemLocales
-                    val list = mutableListOf<Locale>()
-                    for (index in 0 until locales.size()) list.add(locales.get(index))
-                    if (list.isEmpty()) list.add(Locale.getDefault())
-                    list
-                },
-                set = { locale ->
-                    manager.applicationLocales = if (locale == null) LocaleList.getEmptyLocaleList() else LocaleList(locale)
-                },
-            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                localeClient(context)
+            } else {
+                AppLocale.applyDefault(context)
+                ActiveScene.install(context)
+                AppLanguageClient(
+                    supported = { AppLocale.supported(context) },
+                    current = { AppLocale.selected(context) },
+                    systemLocales = { AppLocale.systemLocales() },
+                    set = { locale ->
+                        AppLocale.set(context, locale)
+                        ActiveScene.activity(null)?.recreate()
+                    },
+                )
+            }
         }
         override val testValue: AppLanguageClient = AppLanguageClient()
     }
+}
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private fun localeClient(context: android.content.Context): AppLanguageClient {
+    val manager = context.getSystemService(LocaleManager::class.java)
+    return AppLanguageClient(
+        supported = {
+            val locales = LocaleConfig(context).supportedLocales
+            val list = mutableListOf<Locale>()
+            if (locales != null) {
+                for (index in 0 until locales.size()) list.add(locales.get(index))
+            }
+            list
+        },
+        current = {
+            val locales = manager.applicationLocales
+            if (locales.isEmpty) null else locales.get(0)
+        },
+        systemLocales = {
+            val locales = manager.systemLocales
+            val list = mutableListOf<Locale>()
+            for (index in 0 until locales.size()) list.add(locales.get(index))
+            if (list.isEmpty()) list.add(Locale.getDefault())
+            list
+        },
+        set = { locale ->
+            manager.applicationLocales = if (locale == null) LocaleList.getEmptyLocaleList() else LocaleList(locale)
+        },
+    )
 }
 
 /** The language's name in itself (“Deutsch”, “日本語”, “简体中文”). */
