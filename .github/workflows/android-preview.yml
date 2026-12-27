@@ -1,0 +1,174 @@
+# Builds an installable release APK for the Android 11 feature branch and publishes it as a
+# GitHub pre-release with a short changelog. Runs on pushes to the branch and on dispatch.
+# The APK is a release build signed with a preview key: set ANDROID_PREVIEW_KEYSTORE_BASE64
+# (and optionally ANDROID_PREVIEW_KEYSTORE_PASSWORD / ANDROID_PREVIEW_KEY_ALIAS) as repository
+# secrets to keep one signing key across builds; otherwise a one-off debug key is generated.
+name: Android preview release
+
+on:
+  push:
+    branches: [android-11-min-sdk]
+    paths:
+      - 'android/**'
+      - '.github/workflows/android-preview.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-preview-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare changelog and version
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          short=${SHA::7}
+          echo "SHORT=$short" >> "$GITHUB_ENV"
+          echo "OC_VERSION_SUFFIX=preview.$short" >> "$GITHUB_ENV"
+          if [ "$EVENT" = workflow_dispatch ] || [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            previous_tag=$(git describe --tags --abbrev=0 --match 'android/preview-*' 2>/dev/null || true)
+            if [ -n "$previous_tag" ] && git cat-file -e "$previous_tag^{commit}" 2>/dev/null; then
+              base=$(git rev-list -n 1 "$previous_tag")
+            else
+              base=$(git rev-parse --verify "${SHA}~1" 2>/dev/null || true)
+            fi
+          else
+            base=$BEFORE
+          fi
+          if [ -n "$base" ] && [ "$base" != "$SHA" ]; then
+            changes=$(git log --no-merges --pretty=format:'- %s' "$base..$SHA")
+          else
+            changes=""
+          fi
+          if [ -z "$changes" ]; then
+            changes=$(git log --no-merges --pretty=format:'- %s' -n 10 "$SHA")
+          fi
+          mkdir -p "$RUNNER_TEMP/out"
+          {
+            echo "## Android preview build"
+            echo
+            echo "- **Commit:** \`$SHA\`"
+            echo "- **Version:** \`0.1.0-preview.$short\`"
+            echo "- **Package:** \`ai.opencode.mobilecode\`"
+            echo
+            echo "### Changes"
+            echo
+            echo "$changes"
+            echo
+            echo "### Install"
+            echo
+            echo "Download \`opencode-android.apk\` below and open it on the phone, or run:"
+            echo
+            echo "\`\`\`sh"
+            echo "adb install -r opencode-android.apk"
+            echo "\`\`\`"
+            echo
+            echo "This is a release build signed with a preview key. Uninstall an earlier copy first if Android reports a signature mismatch."
+          } > "$RUNNER_TEMP/out/notes.md"
+          cat "$RUNNER_TEMP/out/notes.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+        with:
+          packages: platform-tools
+
+      - name: Install the SDK platform and build tools
+        run: yes | sdkmanager "platforms;android-37.1" "build-tools;37.0.0" > /dev/null
+
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+
+      - name: Prefer Google's Maven Central mirror
+        run: install -Dm644 .github/gradle/maven-mirror.init.gradle.kts "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/maven-mirror.init.gradle.kts"
+
+      - name: Build release APK
+        working-directory: android
+        env:
+          OC_VERSION_CODE: ${{ github.run_number }}
+        run: ./gradlew :app:assembleRelease
+
+      - name: Sign the release APK
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_PREVIEW_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_PREVIEW_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ vars.ANDROID_PREVIEW_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          unsigned="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          signed="$RUNNER_TEMP/out/opencode-android.apk"
+          keystore="$RUNNER_TEMP/preview.keystore"
+          alias="${KEY_ALIAS:-androiddebugkey}"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$keystore"
+            password="${KEYSTORE_PASSWORD:-android}"
+            echo "Signing with the repository preview keystore."
+          else
+            password="android"
+            keytool -genkeypair -keystore "$keystore" -storepass "$password" -keypass "$password" \
+              -alias "$alias" -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Preview, O=OpenCode, C=US" > /dev/null 2>&1
+            echo "::warning::ANDROID_PREVIEW_KEYSTORE_BASE64 is not set; generated a one-off signing key for this run. Configure the secret to install future builds over this one without uninstalling."
+          fi
+          apksigner=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner | sort -V | tail -1)
+          [ -n "$apksigner" ] || { echo "apksigner not found under $ANDROID_HOME/build-tools" >&2; exit 1; }
+          export KS_PASS="$password"
+          "$apksigner" sign --ks "$keystore" --ks-pass env:KS_PASS --key-pass env:KS_PASS \
+            --ks-key-alias "$alias" --out "$signed" "$unsigned"
+          "$apksigner" verify --verbose --print-certs "$signed"
+          rm -f "$keystore"
+          sha256sum "$signed" | tee "$RUNNER_TEMP/out/SHA256SUMS"
+          {
+            echo
+            echo "APK SHA-256: \`$(sha256sum "$signed" | cut -d' ' -f1)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: opencode-android-preview-${{ env.SHORT }}
+          path: ${{ runner.temp }}/out/opencode-android.apk
+          retention-days: 30
+
+      - name: Publish the GitHub pre-release
+        shell: bash
+        env:
+          SHORT: ${{ env.SHORT }}
+        run: |
+          set -euo pipefail
+          tag="android/preview-$SHORT"
+          title="Android preview - $SHORT"
+          asset="$RUNNER_TEMP/out/opencode-android.apk"
+          notes="$RUNNER_TEMP/out/notes.md"
+          if gh release view "$tag" -R "$GH_REPO" > /dev/null 2>&1; then
+            gh release edit "$tag" -R "$GH_REPO" --title "$title" --notes-file "$notes" --prerelease
+            gh release upload "$tag" "$asset" -R "$GH_REPO" --clobber
+          else
+            gh release create "$tag" -R "$GH_REPO" --draft --target "$GITHUB_SHA" --title "$title" --notes-file "$notes"
+            gh release upload "$tag" "$asset" -R "$GH_REPO" --clobber
+            gh release edit "$tag" -R "$GH_REPO" --draft=false --prerelease
+          fi
+          echo "https://github.com/$GH_REPO/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
